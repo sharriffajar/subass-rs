@@ -194,7 +194,11 @@ impl Renderer {
             None
         };
 
-        let layout_frame = layout::layout_frame(lib, track, &self.cfg, now_ms);
+        let layout_frame = if self.cfg.cache_enabled {
+            layout::layout_frame_cached(lib, track, &self.cfg, now_ms, &mut self.caches.layouts)
+        } else {
+            layout::layout_frame(lib, track, &self.cfg, now_ms)
+        };
         if self.cfg.cache_enabled {
             let mut images = Vec::new();
             for ev in &layout_frame.events {
@@ -507,7 +511,7 @@ mod tests {
         });
         let script = "[Script Info]\nPlayResX: 640\nPlayResY: 480\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(120,200)\\fad(500,500)\\t(0,2000,\\c&H00A0FF&)}Hello\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(300,300)\\kf100}Hi {\\kf100}there\n";
         let track = parse_script(script.as_bytes());
-        let run = |cache: bool| -> (Vec<Vec<RenderedImage>>, usize) {
+        let run = |cache: bool| -> (Vec<Vec<RenderedImage>>, usize, usize) {
             let mut renderer = Renderer::new(RenderConfig {
                 frame_w: 640,
                 frame_h: 480,
@@ -521,12 +525,21 @@ mod tests {
                     imgs.to_vec()
                 })
                 .collect();
-            (frames, renderer.caches.glyphs.used_bytes())
+            (
+                frames,
+                renderer.caches.glyphs.used_bytes(),
+                renderer.caches.layouts.used_bytes(),
+            )
         };
-        let (uncached, uncached_glyph_bytes) = run(false);
-        let (cached, cached_glyph_bytes) = run(true);
+        let (uncached, uncached_glyph_bytes, uncached_layout_bytes) = run(false);
+        let (cached, cached_glyph_bytes, cached_layout_bytes) = run(true);
         assert_eq!(uncached_glyph_bytes, 0, "--no-cache must not populate caches");
+        assert_eq!(
+            uncached_layout_bytes, 0,
+            "--no-cache must not populate layout cache"
+        );
         assert!(cached_glyph_bytes > 0, "glyph cache must be populated");
+        assert!(cached_layout_bytes > 0, "layout cache must be populated");
         assert!(!uncached[0].is_empty());
         let uncached_px: Vec<Vec<u8>> = uncached
             .iter()

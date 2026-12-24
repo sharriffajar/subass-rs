@@ -8,6 +8,7 @@ pub mod bidi_wrap;
 pub mod collision;
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use kurbo::Shape;
@@ -15,6 +16,7 @@ use read_fonts::TableProvider;
 use skrifa::FontRef;
 use unicode_bidi::BidiInfo;
 
+use crate::cache::{FxHasher64, LayoutCache};
 use crate::fonts::{FontId, Library};
 use crate::parser::{
     ass_colour_to_rgba_u32, parse_text_runs, ClipShape, KaraokeKind, OverrideTag, ParsedTrack,
@@ -499,6 +501,27 @@ pub fn layout_frame(
     cfg: &RenderConfig,
     now_ms: i64,
 ) -> LayoutFrame {
+    layout_frame_inner(lib, track, cfg, now_ms, None)
+}
+
+/// Lay out all active events, reusing shaped/wrapped geometry from `layout_cache`.
+pub fn layout_frame_cached(
+    lib: &Library,
+    track: &ParsedTrack,
+    cfg: &RenderConfig,
+    now_ms: i64,
+    layout_cache: &mut LayoutCache,
+) -> LayoutFrame {
+    layout_frame_inner(lib, track, cfg, now_ms, Some(layout_cache))
+}
+
+fn layout_frame_inner(
+    lib: &Library,
+    track: &ParsedTrack,
+    cfg: &RenderConfig,
+    now_ms: i64,
+    mut layout_cache: Option<&mut LayoutCache>,
+) -> LayoutFrame {
     let Some(fs_scale) = compute_frame_scale(&track.info, cfg) else {
         return LayoutFrame::default();
     };
@@ -541,8 +564,16 @@ pub fn layout_frame(
         let ev = &track.events[idx];
         // Measure earlier inactive collision candidates at their start_ms.
         let eval_ms = if is_active_now { now_ms } else { ev.start_ms };
-        if let Some(be) = build_single_event(lib, track, ev, cfg, &fs_scale, eval_ms, is_active_now)
-        {
+        if let Some(be) = build_single_event(
+            lib,
+            track,
+            ev,
+            cfg,
+            &fs_scale,
+            eval_ms,
+            is_active_now,
+            layout_cache.as_deref_mut(),
+        ) {
             built.push(be);
         }
     }
@@ -594,6 +625,7 @@ pub fn layout_frame(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_single_event(
     lib: &Library,
     track: &ParsedTrack,
@@ -602,6 +634,7 @@ fn build_single_event(
     fs_scale: &FrameScale,
     eval_ms: i64,
     is_active_now: bool,
+    mut layout_cache: Option<&mut LayoutCache>,
 ) -> Option<BuiltEvent> {
     let base_style = track.styles.get(ev.style_idx).or_else(|| track.styles.first())?;
     let rel_ms = eval_ms.saturating_sub(ev.start_ms);
@@ -830,31 +863,68 @@ fn build_single_event(
         (1.0, 1.0)
     };
 
-    let mut visual_lines: Vec<Vec<LogicalGlyph>> = Vec::new();
-    for para in &paragraphs {
-        if para.is_empty() {
-            if !paragraphs.is_empty() && raw_drawings.is_empty() {
-                visual_lines.push(Vec::new());
+    let shape_key = shape_cache_key(
+        lib,
+        track,
+        cfg,
+        fs_scale,
+        wrap_style,
+        max_w_px,
+        raw_drawings.is_empty(),
+        &styles_tbl,
+        &paragraphs,
+    );
+    let visual_lines_arc: Arc<Vec<Vec<LogicalGlyph>>> = match layout_cache
+        .as_deref_mut()
+        .and_then(|cache| cache.get(&shape_key))
+        .cloned()
+    {
+        Some(cached) => cached,
+        None => {
+            let mut visual_lines: Vec<Vec<LogicalGlyph>> = Vec::new();
+            for (para_idx, para) in paragraphs.iter().enumerate() {
+                if para.is_empty() {
+                    if !paragraphs.is_empty() && raw_drawings.is_empty() {
+                        visual_lines.push(Vec::new());
+                    }
+                    continue;
+                }
+                let mut logical = shape_paragraph(
+                    lib,
+                    para,
+                    &styles_tbl,
+                    &track.fonts,
+                    fs_scale,
+                    cfg.font_scale as f64,
+                    track.info.kerning,
+                    para_idx as u32,
+                );
+                annotate_break_opportunities(&mut logical);
+                let mut wrapped = wrap_logical_lines(&logical, wrap_style, max_w_px);
+                for line in &mut wrapped {
+                    trim_trailing_ascii_spaces(line);
+                    reorder_visual_line(line);
+                }
+                visual_lines.extend(wrapped);
             }
-            continue;
+            let arc = Arc::new(visual_lines);
+            if let Some(cache) = layout_cache {
+                let mut bytes = 64usize.saturating_add(
+                    arc.len()
+                        .saturating_mul(std::mem::size_of::<Vec<LogicalGlyph>>() + 64),
+                );
+                for line in arc.iter() {
+                    bytes = bytes.saturating_add(
+                        line.capacity()
+                            .saturating_mul(std::mem::size_of::<LogicalGlyph>()),
+                    );
+                }
+                cache.insert(shape_key, Arc::clone(&arc), bytes);
+            }
+            arc
         }
-        let mut logical = shape_paragraph(
-            lib,
-            para,
-            &styles_tbl,
-            &track.fonts,
-            fs_scale,
-            cfg.font_scale as f64,
-            track.info.kerning,
-        );
-        annotate_break_opportunities(&mut logical);
-        let mut wrapped = wrap_logical_lines(&logical, wrap_style, max_w_px);
-        for line in &mut wrapped {
-            trim_trailing_ascii_spaces(line);
-            reorder_visual_line(line);
-        }
-        visual_lines.extend(wrapped);
-    }
+    };
+    let visual_lines: &[Vec<LogicalGlyph>] = &visual_lines_arc;
 
     let has_text = visual_lines.iter().any(|l| !l.is_empty());
     if !has_text && raw_drawings.is_empty() {
@@ -1001,9 +1071,10 @@ fn build_single_event(
             for g in line {
                 let gx0 = pen_measure.0 as f32 / 64.0;
                 let gx1 = (pen_measure.0.saturating_add(g.adv_26_6)) as f32 / 64.0;
-                if g.karaoke_span_id != 0 {
+                let k_span_id = karaoke_meta(&paragraphs, g).0;
+                if k_span_id != 0 {
                     k_bounds
-                        .entry(g.karaoke_span_id)
+                        .entry(k_span_id)
                         .and_modify(|(mn, mx)| {
                             *mn = mn.min(gx0);
                             *mx = mx.max(gx1);
@@ -1021,17 +1092,18 @@ fn build_single_event(
                     .max((fs_scale.scale_y * st.scale_y / 100.0).abs());
                 let x_px = (pen_x.0 + g.x_off_26_6) as f32 / 64.0;
                 let y_px = baseline_y - g.y_off_px;
+                let (k_span_id, k_prog_src, k_is_sweep, k_is_outline) =
+                    karaoke_meta(&paragraphs, g);
                 let (kx0, kx1) = k_bounds
-                    .get(&g.karaoke_span_id)
+                    .get(&k_span_id)
                     .copied()
                     .unwrap_or((x_px, x_px + Fixed26_6(g.adv_26_6).to_f32()));
-                let is_unlit_ko =
-                    g.karaoke_span_id != 0 && g.karaoke_is_outline && g.karaoke_prog < 1.0;
-                let k_prog = if g.karaoke_span_id == 0 || g.karaoke_is_outline {
+                let is_unlit_ko = k_span_id != 0 && k_is_outline && k_prog_src < 1.0;
+                let k_prog = if k_span_id == 0 || k_is_outline {
                     1.0
-                } else if g.karaoke_is_sweep {
-                    g.karaoke_prog
-                } else if g.karaoke_prog >= 1.0 {
+                } else if k_is_sweep {
+                    k_prog_src
+                } else if k_prog_src >= 1.0 {
                     1.0
                 } else {
                     0.0
@@ -1191,6 +1263,74 @@ fn build_single_event(
     })
 }
 
+/// Structural key for the shaped/wrapped/reordered geometry of one event.
+///
+/// Excludes time-varying properties that do not affect glyph geometry (colors, alpha,
+/// opacity, karaoke progress), so color/fade/sweep animation reuses the cached lines.
+#[allow(clippy::too_many_arguments)]
+fn shape_cache_key(
+    lib: &Library,
+    track: &ParsedTrack,
+    cfg: &RenderConfig,
+    fs_scale: &FrameScale,
+    wrap_style: i32,
+    max_w_px: f32,
+    has_no_drawings: bool,
+    styles: &[ResolvedStyle],
+    paragraphs: &[Vec<StyledChar>],
+) -> u64 {
+    let mut h = FxHasher64::default();
+    lib.font_generation.hash(&mut h);
+    track.fonts.len().hash(&mut h);
+    for f in &track.fonts {
+        f.name.hash(&mut h);
+        f.data.len().hash(&mut h);
+        (f.data.as_ref().as_ptr() as usize).hash(&mut h);
+    }
+    fs_scale.scale_x.to_bits().hash(&mut h);
+    fs_scale.scale_y.to_bits().hash(&mut h);
+    cfg.font_scale.to_bits().hash(&mut h);
+    track.info.kerning.hash(&mut h);
+    wrap_style.hash(&mut h);
+    max_w_px.to_bits().hash(&mut h);
+    has_no_drawings.hash(&mut h);
+    styles.len().hash(&mut h);
+    for st in styles {
+        st.font_name.hash(&mut h);
+        st.font_size.to_bits().hash(&mut h);
+        st.bold.hash(&mut h);
+        st.italic.hash(&mut h);
+        st.scale_x.to_bits().hash(&mut h);
+        st.scale_y.to_bits().hash(&mut h);
+        st.spacing.to_bits().hash(&mut h);
+    }
+    paragraphs.len().hash(&mut h);
+    for para in paragraphs {
+        para.len().hash(&mut h);
+        for sc in para {
+            (sc.ch as u32).hash(&mut h);
+            sc.style_idx.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn karaoke_meta(paragraphs: &[Vec<StyledChar>], g: &LogicalGlyph) -> (u32, f32, bool, bool) {
+    paragraphs
+        .get(g.para_idx as usize)
+        .and_then(|p| p.get(g.source_idx as usize))
+        .map(|sc| {
+            (
+                sc.karaoke_span_id,
+                sc.karaoke_prog,
+                sc.karaoke_is_sweep,
+                sc.karaoke_is_outline,
+            )
+        })
+        .unwrap_or((0, 1.0, false, false))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn shape_paragraph(
     lib: &Library,
     para: &[StyledChar],
@@ -1199,6 +1339,7 @@ fn shape_paragraph(
     fs_scale: &FrameScale,
     global_font_scale: f64,
     kerning: bool,
+    para_idx: u32,
 ) -> Vec<LogicalGlyph> {
     let text: String = para.iter().map(|sc| sc.ch).collect();
     let bidi = BidiInfo::new(&text, Some(unicode_bidi::Level::ltr()));
@@ -1211,6 +1352,7 @@ fn shape_paragraph(
 
     struct ResolvedChar<'a> {
         sc: &'a StyledChar,
+        source_idx: u32,
         style_idx: usize,
         level: u8,
         font_id: FontId,
@@ -1222,7 +1364,7 @@ fn shape_paragraph(
         scale_y_bits: u64,
     }
     let mut rchars = Vec::with_capacity(para.len());
-    for (sc, &lvl) in para.iter().zip(levels.iter()) {
+    for (source_idx, (sc, &lvl)) in para.iter().zip(levels.iter()).enumerate() {
         let st = &styles[sc.style_idx];
         let req_w = st.weight();
         let req_it = st.italic;
@@ -1235,6 +1377,7 @@ fn shape_paragraph(
             lib.fallback_for_char(prim_id, sc.ch, req_w, req_it, embedded);
         rchars.push(ResolvedChar {
             sc,
+            source_idx: source_idx as u32,
             style_idx: sc.style_idx,
             level: lvl,
             font_id: fid,
@@ -1333,6 +1476,8 @@ fn shape_paragraph(
                     faux_bold: key.6,
                     faux_italic: key.7,
                     style_idx: rc.style_idx,
+                    para_idx,
+                    source_idx: rc.source_idx,
                     bidi_level: key.5,
                     break_after: false,
                     karaoke_span_id: rc.sc.karaoke_span_id,
@@ -1472,5 +1617,95 @@ mod tests {
         assert_eq!(st.primary_colour, 0x4000_00FF);
         st.apply_tag(&OverrideTag::Reset(Some("Alt".into())), &[def.clone(), alt], &def);
         assert_eq!(st.primary_colour, 0x0000_FF00);
+    }
+
+    #[test]
+    fn layout_cache_reuses_dynamic_geometry_and_invalidates_scale_tween() {
+        let lib = Library::new(crate::LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts"),
+            ],
+            ..Default::default()
+        });
+        let script = "[Script Info]\nPlayResX: 640\nPlayResY: 480\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(160,140)\\fad(1000,1000)\\t(0,1000,\\c&H00A0FF&)}Alpha\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(160,240)\\kf100}Hi {\\kf100}there\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(160,340)\\t(0,1000,\\fscx200)}Scale\n";
+        let track = crate::parser::parse_script(script.as_bytes());
+        let cfg = RenderConfig {
+            frame_w: 640,
+            frame_h: 480,
+            ..Default::default()
+        };
+        let mut cache: LayoutCache = crate::cache::ByteLruCache::new(1024 * 1024);
+
+        type GlyphSnap = (u32, u32, u32, u32, u32, u32);
+        let snapshot = |frame: &LayoutFrame| -> Vec<Vec<GlyphSnap>> {
+            frame
+                .events
+                .iter()
+                .map(|ev| {
+                    ev.glyphs
+                        .iter()
+                        .map(|g| {
+                            (
+                                g.x_px.to_bits(),
+                                g.y_px.to_bits(),
+                                g.fill_color,
+                                g.karaoke_prog.to_bits(),
+                                g.adv_px.to_bits(),
+                                g.scale_x.to_bits(),
+                            )
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        let cached_100 = layout_frame_cached(&lib, &track, &cfg, 100, &mut cache);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(snapshot(&cached_100), snapshot(&layout_frame(&lib, &track, &cfg, 100)));
+
+        let cached_600 = layout_frame_cached(&lib, &track, &cfg, 600, &mut cache);
+        assert_eq!(cache.len(), 4, "only the scale-tween event should miss");
+        assert_eq!(snapshot(&cached_600), snapshot(&layout_frame(&lib, &track, &cfg, 600)));
+
+        let (e0a, e0b) = (&cached_100.events[0], &cached_600.events[0]);
+        assert_eq!(
+            e0a.glyphs
+                .iter()
+                .map(|g| (g.x_px.to_bits(), g.y_px.to_bits()))
+                .collect::<Vec<_>>(),
+            e0b.glyphs
+                .iter()
+                .map(|g| (g.x_px.to_bits(), g.y_px.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(e0a.opacity, e0b.opacity);
+        assert_ne!(e0a.glyphs[0].fill_color, e0b.glyphs[0].fill_color);
+
+        let (e1a, e1b) = (&cached_100.events[1], &cached_600.events[1]);
+        assert_eq!(
+            e1a.glyphs
+                .iter()
+                .map(|g| (g.x_px.to_bits(), g.y_px.to_bits()))
+                .collect::<Vec<_>>(),
+            e1b.glyphs
+                .iter()
+                .map(|g| (g.x_px.to_bits(), g.y_px.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(e1a.glyphs[0].karaoke_prog, e1b.glyphs[0].karaoke_prog);
+
+        let (e2a, e2b) = (&cached_100.events[2], &cached_600.events[2]);
+        assert_ne!(e2a.glyphs[0].scale_x, e2b.glyphs[0].scale_x);
+        assert_ne!(
+            e2a.glyphs
+                .iter()
+                .map(|g| g.adv_px.to_bits())
+                .collect::<Vec<_>>(),
+            e2b.glyphs
+                .iter()
+                .map(|g| g.adv_px.to_bits())
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -1,12 +1,15 @@
 //! Targeted Fase 3 caching: pre-layout structural frame digest (`ChangeKind::Unchanged`),
-//! bounded byte-accounted `OutlineCache` (16 MiB default), and `EventLayerCache` (32 MiB default).
+//! bounded byte-accounted `OutlineCache` (16 MiB default), per-glyph `GlyphBitmapCache`,
+//! shaped visual-line `LayoutCache`, and whole-event `BitmapCache` within the 32 MiB glyph budget.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use kurbo::BezPath;
 
 use crate::fonts::FontId;
+use crate::layout::bidi_wrap::LogicalGlyph;
 use crate::parser::{EventData, ParsedTrack};
 use crate::{RenderConfig, RenderedImage};
 
@@ -281,6 +284,16 @@ pub type GlyphBitmapCache = ByteLruCache<GlyphBitmapKey, GlyphMask>;
 /// Key for 2D rasterized glyph/event layer cache entries.
 pub type BitmapCache = ByteLruCache<u64, Vec<RenderedImage>>;
 pub type OutlineCache = ByteLruCache<OutlineKey, BezPath>;
+pub type LayoutCache = ByteLruCache<u64, Arc<Vec<Vec<LogicalGlyph>>>>;
+
+/// Split the `bitmap_max_size` glyph budget into per-glyph masks, event layers, and layout geometry.
+fn split_glyph_budget(glyph_limit: usize) -> (usize, usize, usize) {
+    let layout_limit = glyph_limit / 8;
+    let remaining = glyph_limit - layout_limit;
+    let glyph_bitmap_limit = remaining / 2;
+    let event_bitmap_limit = remaining - glyph_bitmap_limit;
+    (glyph_bitmap_limit, event_bitmap_limit, layout_limit)
+}
 
 /// Renderer-owned caches bounded by `RenderConfig.{outline_cache_bytes, glyph_cache_bytes}`.
 pub struct RenderCaches {
@@ -289,13 +302,13 @@ pub struct RenderCaches {
     pub outlines: OutlineCache,
     pub glyphs: GlyphBitmapCache,
     pub bitmaps: BitmapCache,
+    pub layouts: LayoutCache,
 }
 
 impl RenderCaches {
     pub fn new(outline_limit: usize, glyph_limit: usize, glyph_max_entries: usize) -> Self {
-        // Split the glyph cache budget evenly between per-glyph bitmaps and whole-event layers.
-        let glyph_bitmap_limit = glyph_limit / 2;
-        let event_bitmap_limit = glyph_limit - glyph_bitmap_limit;
+        let (glyph_bitmap_limit, event_bitmap_limit, layout_limit) =
+            split_glyph_budget(glyph_limit);
         let mut glyphs = ByteLruCache::new(glyph_bitmap_limit);
         glyphs.set_max_entries(glyph_max_entries);
         Self {
@@ -304,6 +317,7 @@ impl RenderCaches {
             outlines: ByteLruCache::new(outline_limit),
             glyphs,
             bitmaps: ByteLruCache::new(event_bitmap_limit),
+            layouts: ByteLruCache::new(layout_limit),
         }
     }
 
@@ -314,6 +328,7 @@ impl RenderCaches {
             self.outlines.clear();
             self.glyphs.clear();
             self.bitmaps.clear();
+            self.layouts.clear();
         }
     }
 
@@ -323,12 +338,13 @@ impl RenderCaches {
         glyph_limit: usize,
         glyph_max_entries: usize,
     ) {
-        let glyph_bitmap_limit = glyph_limit / 2;
-        let event_bitmap_limit = glyph_limit - glyph_bitmap_limit;
+        let (glyph_bitmap_limit, event_bitmap_limit, layout_limit) =
+            split_glyph_budget(glyph_limit);
         self.outlines.set_limit(outline_limit);
         self.glyphs.set_limit(glyph_bitmap_limit);
         self.glyphs.set_max_entries(glyph_max_entries);
         self.bitmaps.set_limit(event_bitmap_limit);
+        self.layouts.set_limit(layout_limit);
     }
 
     pub fn clear(&mut self) {
@@ -336,6 +352,7 @@ impl RenderCaches {
         self.outlines.clear();
         self.glyphs.clear();
         self.bitmaps.clear();
+        self.layouts.clear();
     }
 }
 
