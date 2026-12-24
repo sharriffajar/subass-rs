@@ -1,11 +1,19 @@
-//! Fase 1 CPU rasterizer using `skrifa` outlines + `kurbo` + `tiny-skia::Mask`.
+//! Fase 2 CPU rasterizer using `skrifa` outlines + `kurbo` + `tiny-skia::Mask`.
 //!
 //! Features:
 //! - Y-up font outline flip before faux italic (`Affine::skew(-0.21, 0.0)`) and faux bold
-//! - Underline (`\u1`) and strikeout (`\s1`) bars
+//! - `\p1` vector drawings (`m, n, l, b, s, p, c`) and `\pbo`
+//! - 2D/3D transforms (`\frx`, `\fry`, `\frz`, `\fax`, `\fay`, `\org`) with near-plane clipping
 //! - Per-color-group coverage compositing (`max(dst, src)`) + unconditional fill subtraction
 //! - Anisotropic border (`\xbord != \ybord`) and `BorderStyle = 3` boxes
-//! - Overflow checks and fallible `try_reserve` before buffer allocation
+//! - `\be` binomial blur + dynamic `\blur` (Gaussian `<= 2.0`, 3-pass box blur `> 2.0`)
+//! - Karaoke `\k`/`\kf`/`\K` dual-layer LTR/RTL split
+//! - Rect & vector `\clip` / `\iclip`, `\fad`/`\fade` opacity multiplication, screen cropping
+
+pub mod blur;
+pub mod clip;
+pub mod drawing;
+pub mod transform3d;
 
 use std::collections::BTreeMap;
 
@@ -19,6 +27,11 @@ use crate::fonts::Library;
 use crate::layout::{LayoutFrame, PositionedEvent, VisualLineBox};
 use crate::parser::EmbeddedFont;
 use crate::{ImageKind, RenderConfig, RenderedImage};
+
+use blur::{apply_be, apply_blur};
+use clip::apply_clip;
+use drawing::parse_drawing_commands;
+use transform3d::{apply_transform, TransformSpec};
 
 const MAX_LAYER_PIXELS: usize = 64 * 1024 * 1024;
 
@@ -55,7 +68,9 @@ pub fn rasterize_frame(
 ) -> Vec<RenderedImage> {
     let mut images = Vec::new();
     for ev in &frame.events {
-        rasterize_event(lib, ev, embedded, cfg, &mut images);
+        if ev.opacity > 0.0 {
+            rasterize_event(lib, ev, embedded, cfg, &mut images);
+        }
     }
     images
 }
@@ -78,60 +93,122 @@ fn alloc_zero_vec(len: usize) -> Option<Vec<u8>> {
     Some(v)
 }
 
-fn rasterize_line_boxes(boxes: &[VisualLineBox], cfg: &RenderConfig, out: &mut Vec<RenderedImage>) {
+#[allow(clippy::too_many_arguments)]
+fn finalize_and_emit(
+    out: &mut Vec<RenderedImage>,
+    lx: i32,
+    ly: i32,
+    w: u32,
+    h: u32,
+    mut alpha: Vec<u8>,
+    color: u32,
+    kind: ImageKind,
+    ev: &PositionedEvent,
+    cfg: &RenderConfig,
+) {
+    if (color & 0xFF) >= 0xFF || w == 0 || h == 0 || ev.opacity <= 0.0 {
+        return;
+    }
+    if let Some(clip) = &ev.clip {
+        apply_clip(clip, lx, ly, w, h, &mut alpha);
+    }
+    // Crop strictly into [0, frame_w) x [0, frame_h).
+    let cx0 = lx.max(0);
+    let cy0 = ly.max(0);
+    let cx1 = lx.saturating_add(w as i32).min(cfg.frame_w as i32);
+    let cy1 = ly.saturating_add(h as i32).min(cfg.frame_h as i32);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let cw = (cx1 - cx0) as u32;
+    let ch = (cy1 - cy0) as u32;
+    let mut cropped = if cw == w && ch == h {
+        alpha
+    } else {
+        let Some(mut buf) = alloc_zero_vec(cw as usize * ch as usize) else {
+            return;
+        };
+        let off_x = (cx0 - lx) as usize;
+        let off_y = (cy0 - ly) as usize;
+        for row in 0..ch as usize {
+            let src = (off_y + row) * w as usize + off_x;
+            let dst = row * cw as usize;
+            buf[dst..dst + cw as usize].copy_from_slice(&alpha[src..src + cw as usize]);
+        }
+        buf
+    };
+    if ev.opacity < 0.9999 {
+        let op = ev.opacity.clamp(0.0, 1.0);
+        for a in &mut cropped {
+            *a = (*a as f32 * op).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    if cropped.iter().any(|&a| a > 0) {
+        out.push(RenderedImage {
+            x: cx0,
+            y: cy0,
+            w: cw,
+            h: ch,
+            stride: cw as usize,
+            alpha: cropped,
+            color,
+            kind,
+        });
+    }
+}
+
+fn rasterize_line_boxes(
+    boxes: &[VisualLineBox],
+    ev: &PositionedEvent,
+    cfg: &RenderConfig,
+    out: &mut Vec<RenderedImage>,
+) {
     for b in boxes {
-        let bx0 = (b.x - b.pad_x).floor();
-        let by0 = (b.y_top - b.pad_y).floor();
-        let bx1 = (b.x + b.width + b.pad_x).ceil();
-        let by1 = (b.y_top + b.height + b.pad_y).ceil();
+        let bpad = (3.0 * b.blur_x_px.max(b.blur_y_px)).ceil() as i32 + b.be.max(0) * 2;
+        let bx0 = (b.x - b.pad_x).floor() as i32;
+        let by0 = (b.y_top - b.pad_y).floor() as i32;
+        let bx1 = (b.x + b.width + b.pad_x).ceil() as i32;
+        let by1 = (b.y_top + b.height + b.pad_y).ceil() as i32;
 
-        if (b.shad_x_px != 0.0 || b.shad_y_px != 0.0) && (b.shadow_color & 0xFF) < 0xFF {
-            let sx0 = (bx0 + b.shad_x_px).max(0.0) as i32;
-            let sy0 = (by0 + b.shad_y_px).max(0.0) as i32;
-            let sx1 = (bx1 + b.shad_x_px).min(cfg.frame_w as f32) as i32;
-            let sy1 = (by1 + b.shad_y_px).min(cfg.frame_h as f32) as i32;
-            if sx1 > sx0 && sy1 > sy0 {
-                let w = (sx1 - sx0) as u32;
-                let h = (sy1 - sy0) as u32;
-                if let Some(mut alpha) = alloc_zero_vec(w as usize * h as usize) {
-                    alpha.fill(255);
-                    out.push(RenderedImage {
-                        x: sx0,
-                        y: sy0,
-                        w,
-                        h,
-                        stride: w as usize,
-                        alpha,
-                        color: b.shadow_color,
-                        kind: ImageKind::Shadow,
-                    });
-                }
+        let emit_box = |rx0: i32, ry0: i32, rx1: i32, ry1: i32, color: u32, kind: ImageKind, out: &mut Vec<RenderedImage>| {
+            if (color & 0xFF) >= 0xFF {
+                return;
             }
-        }
+            let x0 = (rx0 - bpad).max(-bpad);
+            let y0 = (ry0 - bpad).max(-bpad);
+            let x1 = (rx1 + bpad).min(cfg.frame_w as i32 + bpad);
+            let y1 = (ry1 + bpad).min(cfg.frame_h as i32 + bpad);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            let w = (x1 - x0) as u32;
+            let h = (y1 - y0) as u32;
+            let Some(mut alpha) = alloc_zero_vec(w as usize * h as usize) else {
+                return;
+            };
+            let fx0 = (rx0 - x0).max(0) as usize;
+            let fy0 = (ry0 - y0).max(0) as usize;
+            let fx1 = (rx1 - x0).min(w as i32).max(0) as usize;
+            let fy1 = (ry1 - y0).min(h as i32).max(0) as usize;
+            for row in fy0..fy1 {
+                alpha[row * w as usize + fx0..row * w as usize + fx1].fill(255);
+            }
+            if b.be > 0 {
+                apply_be(&mut alpha, w as usize, h as usize, b.be);
+            }
+            let sigma = b.blur_x_px.max(b.blur_y_px) as f64;
+            if sigma > 0.0 {
+                apply_blur(&mut alpha, w as usize, h as usize, sigma);
+            }
+            finalize_and_emit(out, x0, y0, w, h, alpha, color, kind, ev, cfg);
+        };
 
-        if (b.box_color & 0xFF) < 0xFF {
-            let x0 = bx0.max(0.0) as i32;
-            let y0 = by0.max(0.0) as i32;
-            let x1 = bx1.min(cfg.frame_w as f32) as i32;
-            let y1 = by1.min(cfg.frame_h as f32) as i32;
-            if x1 > x0 && y1 > y0 {
-                let w = (x1 - x0) as u32;
-                let h = (y1 - y0) as u32;
-                if let Some(mut alpha) = alloc_zero_vec(w as usize * h as usize) {
-                    alpha.fill(255);
-                    out.push(RenderedImage {
-                        x: x0,
-                        y: y0,
-                        w,
-                        h,
-                        stride: w as usize,
-                        alpha,
-                        color: b.box_color,
-                        kind: ImageKind::Outline,
-                    });
-                }
-            }
+        if b.shad_x_px != 0.0 || b.shad_y_px != 0.0 {
+            let sx = b.shad_x_px.round() as i32;
+            let sy = b.shad_y_px.round() as i32;
+            emit_box(bx0 + sx, by0 + sy, bx1 + sx, by1 + sy, b.shadow_color, ImageKind::Shadow, out);
         }
+        emit_box(bx0, by0, bx1, by1, b.box_color, ImageKind::Outline, out);
     }
 }
 
@@ -152,7 +229,6 @@ fn stroke_path_anisotropic(
         };
         return path.stroke(&stroke, 1.0);
     }
-    // Scale path so anisotropic (bx, by) becomes a circular stroke of radius max(bx, by).
     let rx = bx.max(0.05);
     let ry = by.max(0.05);
     let ratio_x = ry / rx;
@@ -167,6 +243,15 @@ fn stroke_path_anisotropic(
     stroked.transform(Transform::from_scale(1.0 / ratio_x, 1.0))
 }
 
+fn apply_blur_pair(buf: &mut [u8], w: usize, h: usize, be: i32, blur_sigma: f64) {
+    if be > 0 {
+        apply_be(buf, w, h, be);
+    }
+    if blur_sigma > 0.0 {
+        apply_blur(buf, w, h, blur_sigma);
+    }
+}
+
 fn rasterize_event(
     lib: &Library,
     ev: &PositionedEvent,
@@ -174,25 +259,125 @@ fn rasterize_event(
     cfg: &RenderConfig,
     out: &mut Vec<RenderedImage>,
 ) {
-    // Emit BorderStyle=3 boxes first (shadow then box).
     if !ev.line_boxes.is_empty() {
-        rasterize_line_boxes(&ev.line_boxes, cfg, out);
+        rasterize_line_boxes(&ev.line_boxes, ev, cfg, out);
     }
-    if ev.glyphs.is_empty() {
+    if ev.glyphs.is_empty() && ev.drawings.is_empty() {
         return;
     }
 
-    type OutlineKey = (u32, i32, i32);
-    type ShadowKey = (u32, i32, i32, i32, i32);
+    type OutlineKey = (u32, i32, i32, i32, i32);
+    type ShadowKey = (u32, i32, i32, i32, i32, i32, i32);
+    type FillKey = (u32, i32, i32);
     let mut fill_all = BezPath::new();
-    let mut fill_groups: BTreeMap<u32, BezPath> = BTreeMap::new();
+    let mut fill_groups: BTreeMap<FillKey, BezPath> = BTreeMap::new();
     let mut outline_groups: BTreeMap<OutlineKey, BezPath> = BTreeMap::new();
     let mut shadow_groups: BTreeMap<ShadowKey, (BezPath, bool)> = BTreeMap::new();
+
+    struct SweepItem {
+        path: BezPath,
+        primary: u32,
+        secondary: u32,
+        split_x: f32,
+        rtl: bool,
+        be: i32,
+        blur_q: i32,
+    }
+    let mut sweep_items: Vec<SweepItem> = Vec::new();
 
     let mut max_bord_x = 0.0f32;
     let mut max_bord_y = 0.0f32;
     let mut max_shad_x = 0.0f32;
     let mut max_shad_y = 0.0f32;
+    let mut max_blur = 0.0f32;
+    let mut max_be = 0i32;
+
+    let mut push_geom = |g_path: &BezPath,
+                         fill_color: u32,
+                         secondary_color: u32,
+                         outline_color: u32,
+                         shadow_color: u32,
+                         bord_x: f32,
+                         bord_y: f32,
+                         shad_x: f32,
+                         shad_y: f32,
+                         be: i32,
+                         blur_x: f32,
+                         blur_y: f32,
+                         border_style: i32,
+                         karaoke_prog: f32,
+                         karaoke_rtl: bool,
+                         kx0: f32,
+                         kx1: f32| {
+        let blur_max = blur_x.max(blur_y);
+        let blur_q = (blur_max * 64.0).round() as i32;
+        max_blur = max_blur.max(blur_max);
+        max_be = max_be.max(be);
+
+        let has_bord = border_style == 1 && (bord_x > 0.0 || bord_y > 0.0);
+        let fill_be = if has_bord { 0 } else { be };
+        let fill_blur_q = if has_bord { 0 } else { blur_q };
+
+        fill_all.extend(g_path.elements().iter().copied());
+        if karaoke_prog <= 0.0 {
+            fill_groups
+                .entry((secondary_color, fill_be, fill_blur_q))
+                .or_default()
+                .extend(g_path.elements().iter().copied());
+        } else if karaoke_prog < 1.0 {
+            let split_x = if karaoke_rtl {
+                kx1 - (kx1 - kx0) * karaoke_prog
+            } else {
+                kx0 + (kx1 - kx0) * karaoke_prog
+            };
+            sweep_items.push(SweepItem {
+                path: g_path.clone(),
+                primary: fill_color,
+                secondary: secondary_color,
+                split_x,
+                rtl: karaoke_rtl,
+                be: fill_be,
+                blur_q: fill_blur_q,
+            });
+        } else {
+            fill_groups
+                .entry((fill_color, fill_be, fill_blur_q))
+                .or_default()
+                .extend(g_path.elements().iter().copied());
+        }
+
+        if has_bord {
+            max_bord_x = max_bord_x.max(bord_x);
+            max_bord_y = max_bord_y.max(bord_y);
+            let bx_q = (bord_x * 64.0).round() as i32;
+            let by_q = (bord_y * 64.0).round() as i32;
+            outline_groups
+                .entry((outline_color, bx_q, by_q, be, blur_q))
+                .or_default()
+                .extend(g_path.elements().iter().copied());
+        }
+
+        if border_style == 1
+            && (shad_x != 0.0 || shad_y != 0.0)
+            && (shadow_color & 0xFF) < 0xFF
+        {
+            max_shad_x = max_shad_x.max(shad_x.abs());
+            max_shad_y = max_shad_y.max(shad_y.abs());
+            let key = (
+                shadow_color,
+                (shad_x * 64.0).round() as i32,
+                (shad_y * 64.0).round() as i32,
+                (bord_x * 64.0).round() as i32,
+                (bord_y * 64.0).round() as i32,
+                be,
+                blur_q,
+            );
+            let entry = shadow_groups
+                .entry(key)
+                .or_insert_with(|| (BezPath::new(), has_bord));
+            entry.0.extend(g_path.elements().iter().copied());
+        }
+    };
 
     for g in &ev.glyphs {
         let Some((bytes, face_index)) = lib.font_bytes_with_embedded(g.font_id, embedded) else {
@@ -226,7 +411,6 @@ fn rasterize_event(
             }
         }
 
-        // Faux bold: expand stroke slightly and merge into glyph fill path.
         if g.faux_bold
             && !g_path.elements().is_empty()
             && let Some(sk) = kurbo_to_tiny_skia(&g_path)
@@ -242,7 +426,6 @@ fn rasterize_event(
             }
         }
 
-        // Underline and strikeout bars.
         let thick = (g.size_px * 0.05).max(1.0);
         if g.underline && g.adv_px > 0.0 {
             let y = g.y_px + g.desc_px * 0.25;
@@ -256,56 +439,117 @@ fn rasterize_event(
         if g_path.elements().is_empty() {
             continue;
         }
-
-        fill_all.extend(g_path.elements().iter().copied());
-        fill_groups
-            .entry(g.fill_color)
-            .or_default()
-            .extend(g_path.elements().iter().copied());
-
-        let has_bord = g.border_style == 1 && (g.bord_x_px > 0.0 || g.bord_y_px > 0.0);
-        if has_bord {
-            max_bord_x = max_bord_x.max(g.bord_x_px);
-            max_bord_y = max_bord_y.max(g.bord_y_px);
-            let bx_q = (g.bord_x_px * 64.0).round() as i32;
-            let by_q = (g.bord_y_px * 64.0).round() as i32;
-            outline_groups
-                .entry((g.outline_color, bx_q, by_q))
-                .or_default()
-                .extend(g_path.elements().iter().copied());
+        if g.fax.abs() >= 1e-6 || g.fay.abs() >= 1e-6 {
+            let py = (g.y_px - g.asc_px) as f64;
+            let px = ev.org_x as f64;
+            let shear = kurbo::Affine::translate((px, py))
+                * kurbo::Affine::new([1.0, g.fay, g.fax, 1.0, 0.0, 0.0])
+                * kurbo::Affine::translate((-px, -py));
+            g_path.apply_affine(shear);
+        }
+        let xf_spec = TransformSpec {
+            frx_deg: g.frx,
+            fry_deg: g.fry,
+            frz_deg: g.frz,
+            fax: 0.0,
+            fay: 0.0,
+            org_x: ev.org_x as f64,
+            org_y: ev.org_y as f64,
+            z_cam: ev.z_cam,
+            near_plane: ev.near_plane,
+            est_scale: ev.est_scale,
+        };
+        let transformed = apply_transform(&g_path, &xf_spec);
+        if transformed.elements().is_empty() {
+            continue;
         }
 
-        if g.border_style == 1
-            && (g.shad_x_px != 0.0 || g.shad_y_px != 0.0)
-            && (g.shadow_color & 0xFF) < 0xFF
-        {
-            max_shad_x = max_shad_x.max(g.shad_x_px.abs());
-            max_shad_y = max_shad_y.max(g.shad_y_px.abs());
-            let key = (
-                g.shadow_color,
-                (g.shad_x_px * 64.0).round() as i32,
-                (g.shad_y_px * 64.0).round() as i32,
-                (g.bord_x_px * 64.0).round() as i32,
-                (g.bord_y_px * 64.0).round() as i32,
-            );
-            let entry = shadow_groups
-                .entry(key)
-                .or_insert_with(|| (BezPath::new(), has_bord));
-            entry.0.extend(g_path.elements().iter().copied());
+        push_geom(
+            &transformed,
+            g.fill_color,
+            g.secondary_color,
+            g.outline_color,
+            g.shadow_color,
+            g.bord_x_px,
+            g.bord_y_px,
+            g.shad_x_px,
+            g.shad_y_px,
+            g.be,
+            g.blur_x_px,
+            g.blur_y_px,
+            g.border_style,
+            g.karaoke_prog,
+            g.karaoke_rtl,
+            g.karaoke_x0,
+            g.karaoke_x1,
+        );
+    }
+
+    for d in &ev.drawings {
+        let bez = parse_drawing_commands(
+            &d.commands,
+            d.scale_x as f64,
+            d.scale_y as f64,
+            d.x_px as f64,
+            d.y_px as f64,
+        );
+        if bez.elements().is_empty() {
+            continue;
         }
+        let xf_spec = TransformSpec {
+            frx_deg: d.frx,
+            fry_deg: d.fry,
+            frz_deg: d.frz,
+            fax: d.fax,
+            fay: d.fay,
+            org_x: ev.org_x as f64,
+            org_y: ev.org_y as f64,
+            z_cam: ev.z_cam,
+            near_plane: ev.near_plane,
+            est_scale: ev.est_scale,
+        };
+        let transformed = apply_transform(&bez, &xf_spec);
+        if transformed.elements().is_empty() {
+            continue;
+        }
+        push_geom(
+            &transformed,
+            d.fill_color,
+            d.fill_color,
+            d.outline_color,
+            d.shadow_color,
+            d.bord_x_px,
+            d.bord_y_px,
+            d.shad_x_px,
+            d.shad_y_px,
+            d.be,
+            d.blur_x_px,
+            d.blur_y_px,
+            d.border_style,
+            1.0,
+            false,
+            0.0,
+            0.0,
+        );
     }
 
     let Some(fill_all_path) = kurbo_to_tiny_skia(&fill_all) else {
         return;
     };
     let bounds = fill_all_path.bounds();
-    let pad_x = max_bord_x.ceil() + max_shad_x.ceil() + 2.0;
-    let pad_y = max_bord_y.ceil() + max_shad_y.ceil() + 2.0;
+    let blur_pad = (3.0 * max_blur).ceil() + (max_be.max(0) as f32) * 2.0 + 2.0;
+    let pad_x = max_bord_x.ceil() + max_shad_x.ceil() + blur_pad;
+    let pad_y = max_bord_y.ceil() + max_shad_y.ceil() + blur_pad;
 
-    let x0 = (bounds.left() - pad_x).floor().max(0.0) as i32;
-    let y0 = (bounds.top() - pad_y).floor().max(0.0) as i32;
-    let x1 = (bounds.right() + pad_x).ceil().min(cfg.frame_w as f32) as i32;
-    let y1 = (bounds.bottom() + pad_y).ceil().min(cfg.frame_h as f32) as i32;
+    // Intersect to [-blur_pad, frame_w + blur_pad) x [-blur_pad, frame_h + blur_pad) before alloc.
+    let x0 = (bounds.left() - pad_x).floor().max(-blur_pad) as i32;
+    let y0 = (bounds.top() - pad_y).floor().max(-blur_pad) as i32;
+    let x1 = (bounds.right() + pad_x)
+        .ceil()
+        .min(cfg.frame_w as f32 + blur_pad) as i32;
+    let y1 = (bounds.bottom() + pad_y)
+        .ceil()
+        .min(cfg.frame_h as f32 + blur_pad) as i32;
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -317,9 +561,10 @@ fn rasterize_event(
         return;
     };
     fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
+    let fill_all_data = fill_all_mask.data();
 
     // 1. Emit Shadow layers (2).
-    for ((color, sx_q, sy_q, bx_q, by_q), (bez, has_bord)) in shadow_groups {
+    for ((color, sx_q, sy_q, bx_q, by_q, be, blur_q), (bez, has_bord)) in shadow_groups {
         let Some(path) = kurbo_to_tiny_skia(&bez) else {
             continue;
         };
@@ -355,23 +600,12 @@ fn rasterize_event(
                     src[(sr as u32 * w + sc as u32) as usize];
             }
         }
-        if buf.iter().any(|&a| a > 0) {
-            out.push(RenderedImage {
-                x: x0,
-                y: y0,
-                w,
-                h,
-                stride: w as usize,
-                alpha: buf,
-                color,
-                kind: ImageKind::Shadow,
-            });
-        }
+        apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Shadow, ev, cfg);
     }
 
     // 2. Emit Outline layers (1) with unconditional fill coverage subtraction.
-    let fill_all_data = fill_all_mask.data();
-    for ((color, bx_q, by_q), bez) in outline_groups {
+    for ((color, bx_q, by_q, be, blur_q), bez) in outline_groups {
         if (color & 0xFF) >= 0xFF {
             continue;
         }
@@ -387,28 +621,27 @@ fn rasterize_event(
             continue;
         };
         m.fill_path(&stroked, FillRule::Winding, true, tx);
-        let buf: Vec<u8> = m
-            .data()
-            .iter()
-            .zip(fill_all_data.iter())
-            .map(|(&oa, &fa)| oa.saturating_sub(fa))
-            .collect();
+        let mut buf: Vec<u8> = if be == 0 && blur_q == 0 {
+            m.data()
+                .iter()
+                .zip(fill_all_data.iter())
+                .map(|(&oa, &fa)| oa.saturating_sub(fa))
+                .collect()
+        } else {
+            let mut b = m.data().to_vec();
+            apply_blur_pair(&mut b, w as usize, h as usize, be, blur_q as f64 / 64.0);
+            for (oa, &fa) in b.iter_mut().zip(fill_all_data.iter()) {
+                *oa = oa.saturating_sub(fa);
+            }
+            b
+        };
         if buf.iter().any(|&a| a > 0) {
-            out.push(RenderedImage {
-                x: x0,
-                y: y0,
-                w,
-                h,
-                stride: w as usize,
-                alpha: buf,
-                color,
-                kind: ImageKind::Outline,
-            });
+            finalize_and_emit(out, x0, y0, w, h, std::mem::take(&mut buf), color, ImageKind::Outline, ev, cfg);
         }
     }
 
-    // 3. Emit Character fill layers (0) per color group.
-    for (color, bez) in fill_groups {
+    // 3. Emit Character fill layers (0) per color/blur group.
+    for ((color, be, blur_q), bez) in fill_groups {
         if (color & 0xFF) >= 0xFF {
             continue;
         }
@@ -419,18 +652,50 @@ fn rasterize_event(
             continue;
         };
         m.fill_path(&path, FillRule::Winding, true, tx);
-        if m.data().iter().any(|&a| a > 0) {
-            out.push(RenderedImage {
-                x: x0,
-                y: y0,
-                w,
-                h,
-                stride: w as usize,
-                alpha: m.data().to_vec(),
-                color,
-                kind: ImageKind::Character,
-            });
+        let mut buf = m.data().to_vec();
+        apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
+    }
+
+    // 4. Emit partially swept karaoke (\kf/\K) dual-color Character fills.
+    for item in sweep_items {
+        let Some(path) = kurbo_to_tiny_skia(&item.path) else {
+            continue;
+        };
+        let Some(mut m) = alloc_mask(w, h) else {
+            continue;
+        };
+        m.fill_path(&path, FillRule::Winding, true, tx);
+        let mut base = m.data().to_vec();
+        apply_blur_pair(
+            &mut base,
+            w as usize,
+            h as usize,
+            item.be,
+            item.blur_q as f64 / 64.0,
+        );
+        let Some(mut lit) = alloc_zero_vec(base.len()) else {
+            continue;
+        };
+        let Some(mut unlit) = alloc_zero_vec(base.len()) else {
+            continue;
+        };
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let px = (x0 + col as i32) as f32;
+                let idx = row * w as usize + col;
+                let a = base[idx];
+                if a == 0 {
+                    continue;
+                }
+                let f = (item.split_x - px).clamp(0.0, 1.0);
+                let lit_frac = if item.rtl { 1.0 - f } else { f };
+                lit[idx] = (a as f32 * lit_frac).round() as u8;
+                unlit[idx] = a.saturating_sub(lit[idx]);
+            }
         }
+        finalize_and_emit(out, x0, y0, w, h, unlit, item.secondary, ImageKind::Character, ev, cfg);
+        finalize_and_emit(out, x0, y0, w, h, lit, item.primary, ImageKind::Character, ev, cfg);
     }
 }
 

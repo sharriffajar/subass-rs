@@ -1,0 +1,16 @@
+[Script Info]
+Title: Animation t, move, fad, and fade
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,52,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,2,1,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\move(300,200,900,200,0,4000)\c&H0000FF&\t(0,4000,\c&H00FF00&\fscx130\fscy130)}Moving Transform
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(640,420)\fad(1000,1000)}Simple Fade
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(640,560)\fade(255,0,180,0,2000,3000,4000)}Complex Fade

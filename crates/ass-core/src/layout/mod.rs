@@ -1,26 +1,38 @@
-//! Fase 1 layout: override tag resolution, PlayRes/LayoutRes/PAR scaling,
-//! OS/2 WinAscent/WinDescent metrics, UAX #9 levels -> `harfrust` shaping ->
-//! logical `WrapStyle 0..3` wrap -> per-visual-line BiDi reordering.
+//! Layout engine: override resolution, `\t`/`\move`/`\fad`/`\fade`,
+//! PlayRes/LayoutRes/PAR scaling, OS/2 WinAscent/WinDescent metrics, UAX #9 levels ->
+//! `harfrust` shaping -> logical `WrapStyle 0..3` wrap -> per-visual-line BiDi reorder,
+//! `\p1` drawings, karaoke `\k`/`\kf`/`\K`, and `Collisions: Normal`.
 
+pub mod anim;
 pub mod bidi_wrap;
+pub mod collision;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use kurbo::Shape;
 use read_fonts::TableProvider;
 use skrifa::FontRef;
 use unicode_bidi::BidiInfo;
 
 use crate::fonts::{FontId, Library};
 use crate::parser::{
-    ass_colour_to_rgba_u32, parse_text_runs, OverrideTag, ParsedTrack, ScriptInfo, StyleData,
-    TextSegment,
+    ass_colour_to_rgba_u32, parse_text_runs, ClipShape, KaraokeKind, OverrideTag, ParsedTrack,
+    ScriptInfo, StyleData, TextSegment,
 };
+use crate::raster::clip::EventClip;
+use crate::raster::drawing::parse_drawing_commands;
 use crate::{AspectMode, RenderConfig};
 
+use anim::{
+    eval_fade_opacity, eval_karaoke_progress, eval_move, lerp_alpha_byte, lerp_ass_bgr, lerp_f64,
+    transform_progress,
+};
 use bidi_wrap::{
     annotate_break_opportunities, reorder_visual_line, trim_trailing_ascii_spaces,
     trimmed_width_px, wrap_logical_lines, LogicalGlyph,
 };
+use collision::{resolve_collisions, CollisionBox};
 
 /// 26.6 fixed-point pixel coordinate (`1/64 px` per unit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -105,6 +117,14 @@ pub struct ResolvedStyle {
     pub bord_y: f64,
     pub shad_x: f64,
     pub shad_y: f64,
+    pub frx: f64,
+    pub fry: f64,
+    pub frz: f64,
+    pub fax: f64,
+    pub fay: f64,
+    pub be: i32,
+    pub blur: f64,
+    pub pbo: f64,
     pub drawing_mode: i32,
 }
 
@@ -129,6 +149,14 @@ impl From<&StyleData> for ResolvedStyle {
             bord_y: s.outline,
             shad_x: s.shadow,
             shad_y: s.shadow,
+            frx: 0.0,
+            fry: 0.0,
+            frz: s.angle,
+            fax: 0.0,
+            fay: 0.0,
+            be: 0,
+            blur: 0.0,
+            pbo: 0.0,
             drawing_mode: 0,
         }
     }
@@ -143,9 +171,21 @@ impl ResolvedStyle {
         }
     }
 
-    fn apply_tag(&mut self, tag: &OverrideTag, styles: &[StyleData], default_style: &StyleData) {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tag_timed(
+        &mut self,
+        tag: &OverrideTag,
+        styles: &[StyleData],
+        default_style: &StyleData,
+        rel_ms: i64,
+        duration_ms: i64,
+        progress: f64,
+        active_clip: &mut Option<EventClip>,
+        fs_scale: &FrameScale,
+    ) {
+        let p = progress.clamp(0.0, 1.0);
         match tag {
-            OverrideTag::FontName(n) => {
+            OverrideTag::FontName(n) if p >= 0.5 || p == 1.0 => {
                 self.font_name = if n.is_empty() {
                     default_style.font_name.clone()
                 } else {
@@ -153,27 +193,38 @@ impl ResolvedStyle {
                 };
             }
             OverrideTag::FontSize(v) => {
-                self.font_size = if *v == 0.0 {
+                let target = if *v == 0.0 {
                     default_style.font_size
                 } else {
                     *v
                 };
+                self.font_size = lerp_f64(self.font_size, target, p);
             }
-            OverrideTag::ScaleX(v) => self.scale_x = *v,
-            OverrideTag::ScaleY(v) => self.scale_y = *v,
-            OverrideTag::Spacing(v) => self.spacing = *v,
+            OverrideTag::ScaleX(v) => self.scale_x = lerp_f64(self.scale_x, *v, p),
+            OverrideTag::ScaleY(v) => self.scale_y = lerp_f64(self.scale_y, *v, p),
+            OverrideTag::Spacing(v) => self.spacing = lerp_f64(self.spacing, *v, p),
             OverrideTag::Border(v) => {
-                self.bord_x = *v;
-                self.bord_y = *v;
+                self.bord_x = lerp_f64(self.bord_x, *v, p);
+                self.bord_y = lerp_f64(self.bord_y, *v, p);
             }
-            OverrideTag::BorderX(v) => self.bord_x = *v,
-            OverrideTag::BorderY(v) => self.bord_y = *v,
+            OverrideTag::BorderX(v) => self.bord_x = lerp_f64(self.bord_x, *v, p),
+            OverrideTag::BorderY(v) => self.bord_y = lerp_f64(self.bord_y, *v, p),
             OverrideTag::Shadow(v) => {
-                self.shad_x = *v;
-                self.shad_y = *v;
+                self.shad_x = lerp_f64(self.shad_x, *v, p);
+                self.shad_y = lerp_f64(self.shad_y, *v, p);
             }
-            OverrideTag::ShadowX(v) => self.shad_x = *v,
-            OverrideTag::ShadowY(v) => self.shad_y = *v,
+            OverrideTag::ShadowX(v) => self.shad_x = lerp_f64(self.shad_x, *v, p),
+            OverrideTag::ShadowY(v) => self.shad_y = lerp_f64(self.shad_y, *v, p),
+            OverrideTag::RotX(v) => self.frx = lerp_f64(self.frx, *v, p),
+            OverrideTag::RotY(v) => self.fry = lerp_f64(self.fry, *v, p),
+            OverrideTag::RotZ(v) => self.frz = lerp_f64(self.frz, *v, p),
+            OverrideTag::ShearX(v) => self.fax = lerp_f64(self.fax, *v, p),
+            OverrideTag::ShearY(v) => self.fay = lerp_f64(self.fay, *v, p),
+            OverrideTag::BlurEdges(v) => {
+                self.be = lerp_f64(self.be as f64, *v as f64, p).round() as i32;
+            }
+            OverrideTag::Blur(v) => self.blur = lerp_f64(self.blur, *v, p),
+            OverrideTag::BaselineOffset(v) => self.pbo = lerp_f64(self.pbo, *v, p),
             OverrideTag::Colour { index, bgr } => {
                 let dst = match index {
                     1 => &mut self.primary_colour,
@@ -182,46 +233,125 @@ impl ResolvedStyle {
                     4 => &mut self.back_colour,
                     _ => return,
                 };
-                *dst = (*dst & 0xFF00_0000) | (bgr & 0x00FF_FFFF);
+                *dst = lerp_ass_bgr(*dst, *bgr, p);
             }
             OverrideTag::Alpha { index, alpha } => {
-                let a = (*alpha as u32) << 24;
+                let apply_one = |dst: &mut u32| {
+                    let cur_a = ((*dst >> 24) & 0xFF) as u8;
+                    let na = lerp_alpha_byte(cur_a, *alpha, p) as u32;
+                    *dst = (*dst & 0x00FF_FFFF) | (na << 24);
+                };
                 match index {
                     0 => {
-                        for dst in [
-                            &mut self.primary_colour,
-                            &mut self.secondary_colour,
-                            &mut self.outline_colour,
-                            &mut self.back_colour,
-                        ] {
-                            *dst = (*dst & 0x00FF_FFFF) | a;
-                        }
+                        apply_one(&mut self.primary_colour);
+                        apply_one(&mut self.secondary_colour);
+                        apply_one(&mut self.outline_colour);
+                        apply_one(&mut self.back_colour);
                     }
-                    1 => self.primary_colour = (self.primary_colour & 0x00FF_FFFF) | a,
-                    2 => self.secondary_colour = (self.secondary_colour & 0x00FF_FFFF) | a,
-                    3 => self.outline_colour = (self.outline_colour & 0x00FF_FFFF) | a,
-                    4 => self.back_colour = (self.back_colour & 0x00FF_FFFF) | a,
+                    1 => apply_one(&mut self.primary_colour),
+                    2 => apply_one(&mut self.secondary_colour),
+                    3 => apply_one(&mut self.outline_colour),
+                    4 => apply_one(&mut self.back_colour),
                     _ => {}
                 }
             }
-            OverrideTag::Bold(v) => self.bold = *v,
-            OverrideTag::Italic(v) => self.italic = *v,
-            OverrideTag::Underline(v) => self.underline = *v,
-            OverrideTag::StrikeOut(v) => self.strike_out = *v,
-            OverrideTag::DrawingMode(v) => self.drawing_mode = *v,
-            OverrideTag::Reset(name_opt) => {
+            OverrideTag::Bold(v) if p >= 1.0 => self.bold = *v,
+            OverrideTag::Italic(v) if p >= 1.0 => self.italic = *v,
+            OverrideTag::Underline(v) if p >= 1.0 => self.underline = *v,
+            OverrideTag::StrikeOut(v) if p >= 1.0 => self.strike_out = *v,
+            OverrideTag::DrawingMode(v) if p >= 1.0 => self.drawing_mode = *v,
+            OverrideTag::Reset(name_opt) if p >= 1.0 => {
                 let target = name_opt
                     .as_deref()
                     .and_then(|n| styles.iter().find(|s| s.name.eq_ignore_ascii_case(n)))
                     .unwrap_or(default_style);
                 *self = ResolvedStyle::from(target);
             }
+            OverrideTag::Clip { inverse, shape } => match shape {
+                ClipShape::Rect(x1, y1, x2, y2) => {
+                    let sx1 = x1 * fs_scale.scale_x;
+                    let sy1 = y1 * fs_scale.scale_y;
+                    let sx2 = x2 * fs_scale.scale_x;
+                    let sy2 = y2 * fs_scale.scale_y;
+                    if p < 1.0
+                        && let Some(EventClip::Rect {
+                            x1: ox1,
+                            y1: oy1,
+                            x2: ox2,
+                            y2: oy2,
+                            ..
+                        }) = active_clip
+                    {
+                        *active_clip = Some(EventClip::Rect {
+                            inverse: *inverse,
+                            x1: lerp_f64(*ox1, sx1, p),
+                            y1: lerp_f64(*oy1, sy1, p),
+                            x2: lerp_f64(*ox2, sx2, p),
+                            y2: lerp_f64(*oy2, sy2, p),
+                        });
+                    } else if p > 0.0 || p == 1.0 {
+                        *active_clip = Some(EventClip::Rect {
+                            inverse: *inverse,
+                            x1: sx1,
+                            y1: sy1,
+                            x2: sx2,
+                            y2: sy2,
+                        });
+                    }
+                }
+                ClipShape::Vector { scale, commands } => {
+                    if p > 0.0 {
+                        *active_clip = Some(EventClip::Vector {
+                            inverse: *inverse,
+                            scale: *scale,
+                            commands: commands.clone(),
+                            scale_x: fs_scale.scale_x,
+                            scale_y: fs_scale.scale_y,
+                        });
+                    }
+                }
+            },
+            OverrideTag::Transform {
+                t1,
+                t2,
+                accel,
+                tags,
+            } => {
+                let tp = transform_progress(rel_ms, duration_ms, *t1, *t2, *accel);
+                if tp > 0.0 {
+                    for inner in tags {
+                        self.apply_tag_timed(
+                            inner,
+                            styles,
+                            default_style,
+                            rel_ms,
+                            duration_ms,
+                            tp,
+                            active_clip,
+                            fs_scale,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
+
+    #[cfg(test)]
+    fn apply_tag(&mut self, tag: &OverrideTag, styles: &[StyleData], default_style: &StyleData) {
+        let mut clip = None;
+        let fs = FrameScale {
+            scale_x: 1.0,
+            scale_y: 1.0,
+            par: 1.0,
+            layout_res_x: 1280.0,
+            layout_res_y: 720.0,
+        };
+        self.apply_tag_timed(tag, styles, default_style, 0, 1000, 1.0, &mut clip, &fs);
+    }
 }
 
-/// Shaped glyph positioned relative to screen origin, carrying per-glyph style properties.
+/// Shaped glyph positioned relative to screen origin, carrying per-glyph style & effect state.
 #[derive(Debug, Clone)]
 pub struct PositionedGlyph {
     pub font_id: FontId,
@@ -234,18 +364,57 @@ pub struct PositionedGlyph {
     pub faux_bold: bool,
     pub faux_italic: bool,
     pub fill_color: u32,
+    pub secondary_color: u32,
     pub outline_color: u32,
     pub shadow_color: u32,
     pub bord_x_px: f32,
     pub bord_y_px: f32,
     pub shad_x_px: f32,
     pub shad_y_px: f32,
+    pub be: i32,
+    pub blur_x_px: f32,
+    pub blur_y_px: f32,
+    pub frx: f64,
+    pub fry: f64,
+    pub frz: f64,
+    pub fax: f64,
+    pub fay: f64,
     pub border_style: i32,
     pub underline: bool,
     pub strike_out: bool,
     pub adv_px: f32,
     pub asc_px: f32,
     pub desc_px: f32,
+    pub karaoke_prog: f32,
+    pub karaoke_rtl: bool,
+    pub karaoke_x0: f32,
+    pub karaoke_x1: f32,
+}
+
+/// Positioned `\p1` vector drawing payload.
+#[derive(Debug, Clone)]
+pub struct PositionedDrawing {
+    pub commands: String,
+    pub x_px: f32,
+    pub y_px: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub fill_color: u32,
+    pub outline_color: u32,
+    pub shadow_color: u32,
+    pub bord_x_px: f32,
+    pub bord_y_px: f32,
+    pub shad_x_px: f32,
+    pub shad_y_px: f32,
+    pub be: i32,
+    pub blur_x_px: f32,
+    pub blur_y_px: f32,
+    pub frx: f64,
+    pub fry: f64,
+    pub frz: f64,
+    pub fax: f64,
+    pub fay: f64,
+    pub border_style: i32,
 }
 
 /// Bounding box of one wrapped visual line (for `BorderStyle = 3` opaque boxes).
@@ -261,13 +430,24 @@ pub struct VisualLineBox {
     pub shadow_color: u32,
     pub shad_x_px: f32,
     pub shad_y_px: f32,
+    pub be: i32,
+    pub blur_x_px: f32,
+    pub blur_y_px: f32,
 }
 
-/// Laid-out dialogue event ready for rasterization.
+/// Laid-out dialogue/typesetting event ready for rasterization.
 #[derive(Debug, Clone)]
 pub struct PositionedEvent {
     pub glyphs: Vec<PositionedGlyph>,
     pub line_boxes: Vec<VisualLineBox>,
+    pub drawings: Vec<PositionedDrawing>,
+    pub opacity: f32,
+    pub clip: Option<EventClip>,
+    pub org_x: f32,
+    pub org_y: f32,
+    pub z_cam: f64,
+    pub near_plane: f64,
+    pub est_scale: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -278,15 +458,39 @@ pub struct LayoutFrame {
 struct StyledChar {
     ch: char,
     style_idx: usize,
+    karaoke_span_id: u32,
+    karaoke_prog: f32,
+    karaoke_is_sweep: bool,
+}
+
+struct RawDrawing {
+    commands: String,
+    style_idx: usize,
 }
 
 struct EventLevelMeta {
     alignment: Option<i32>,
     pos: Option<(f64, f64)>,
+    is_positioned: bool,
+    org: Option<(f64, f64)>,
+    fade_simple: Option<(i64, i64)>,
+    fade_complex: Option<(u8, u8, u8, i64, i64, i64, i64)>,
     wrap_style: Option<i32>,
 }
 
-/// Lay out all active events at `now_ms`.
+struct BuiltEvent {
+    positioned: PositionedEvent,
+    bbox: Option<(f32, f32, f32, f32)>,
+    align_group: u8,
+    is_positioned: bool,
+    margin_v: f32,
+    layer: i32,
+    start_ms: i64,
+    end_ms: i64,
+    is_active_now: bool,
+}
+
+/// Lay out all active events at `now_ms`, applying `Collisions: Normal` locked at `start_ms`.
 pub fn layout_frame(
     lib: &Library,
     track: &ParsedTrack,
@@ -296,162 +500,376 @@ pub fn layout_frame(
     let Some(fs_scale) = compute_frame_scale(&track.info, cfg) else {
         return LayoutFrame::default();
     };
-    let mut active: Vec<_> = track
+
+    let active_indices: Vec<usize> = track
         .events
         .iter()
         .enumerate()
-        .filter(|(_, ev)| {
+        .filter_map(|(idx, ev)| {
             let end_ms = ev.start_ms.saturating_add(ev.duration_ms);
-            ev.start_ms <= now_ms && now_ms < end_ms
+            (ev.start_ms <= now_ms && now_ms < end_ms).then_some(idx)
         })
         .collect();
-    active.sort_by_key(|(idx, ev)| (ev.layer, ev.start_ms, *idx));
+    if active_indices.is_empty() {
+        return LayoutFrame::default();
+    }
+
+    let min_active_start = active_indices
+        .iter()
+        .map(|&i| track.events[i].start_ms)
+        .min()
+        .unwrap_or(now_ms);
+
+    // Include earlier overlapping non-positioned events so collision stacking locks at start_ms.
+    let mut candidate_indices: Vec<(i32, i64, usize, bool)> = Vec::new();
+    for (idx, ev) in track.events.iter().enumerate() {
+        let end_ms = ev.start_ms.saturating_add(ev.duration_ms);
+        if ev.duration_ms <= 0 || ev.start_ms > now_ms {
+            continue;
+        }
+        let is_active = ev.start_ms <= now_ms && now_ms < end_ms;
+        if is_active || end_ms > min_active_start {
+            candidate_indices.push((ev.layer, ev.start_ms, idx, is_active));
+        }
+    }
+    candidate_indices.sort_by_key(|&(layer, start, idx, _)| (layer, start, idx));
+
+    let mut built = Vec::with_capacity(candidate_indices.len());
+    for (_, _, idx, is_active_now) in candidate_indices {
+        let ev = &track.events[idx];
+        // Measure earlier inactive collision candidates at their start_ms.
+        let eval_ms = if is_active_now { now_ms } else { ev.start_ms };
+        if let Some(be) = build_single_event(lib, track, ev, cfg, &fs_scale, eval_ms, is_active_now)
+        {
+            built.push(be);
+        }
+    }
+
+    // Run Collisions: Normal over non-positioned events.
+    let mut col_items = Vec::new();
+    for (slot, b) in built.iter().enumerate() {
+        if !b.is_positioned
+            && let Some((x0, y0, x1, y1)) = b.bbox
+        {
+            col_items.push(CollisionBox {
+                out_slot: slot,
+                layer: b.layer,
+                align_group: b.align_group,
+                start_ms: b.start_ms,
+                end_ms: b.end_ms,
+                x0,
+                y0,
+                x1,
+                y1,
+                margin_v: b.margin_v,
+            });
+        }
+    }
+    let shifts = resolve_collisions(&col_items, built.len(), cfg.frame_h as f32);
 
     let mut out = LayoutFrame::default();
-    for (_, ev) in active {
-        let Some(base_style) = track.styles.get(ev.style_idx).or_else(|| track.styles.first())
-        else {
+    for (slot, mut b) in built.into_iter().enumerate() {
+        if !b.is_active_now || b.positioned.opacity <= 0.0 {
             continue;
-        };
-        let segs = parse_text_runs(&ev.text);
+        }
+        let dy = shifts[slot];
+        if dy != 0.0 {
+            for g in &mut b.positioned.glyphs {
+                g.y_px += dy;
+            }
+            for lb in &mut b.positioned.line_boxes {
+                lb.y_top += dy;
+            }
+            for d in &mut b.positioned.drawings {
+                d.y_px += dy;
+            }
+            b.positioned.org_y += dy;
+        }
+        out.events.push(b.positioned);
+    }
+    out
+}
 
-        // First pass: capture first-wins event-level overrides (\an/\a, \pos/\move) and \q.
-        let mut meta = EventLevelMeta {
-            alignment: None,
-            pos: None,
-            wrap_style: None,
-        };
-        for seg in &segs {
-            if let TextSegment::Tags(tags) = seg {
-                for t in tags {
-                    match t {
-                        OverrideTag::Alignment(an) if meta.alignment.is_none() => {
-                            meta.alignment = Some(*an);
-                        }
-                        OverrideTag::Pos(x, y) if meta.pos.is_none() => {
-                            meta.pos = Some((*x, *y));
-                        }
-                        OverrideTag::Move { x1, y1, .. } if meta.pos.is_none() => {
-                            // Full \move interpolation arrives in Fase 2.
-                            meta.pos = Some((*x1, *y1));
-                        }
-                        OverrideTag::WrapStyle(q) => {
-                            meta.wrap_style = Some(*q);
-                        }
-                        _ => {}
+fn build_single_event(
+    lib: &Library,
+    track: &ParsedTrack,
+    ev: &crate::parser::EventData,
+    cfg: &RenderConfig,
+    fs_scale: &FrameScale,
+    eval_ms: i64,
+    is_active_now: bool,
+) -> Option<BuiltEvent> {
+    let base_style = track.styles.get(ev.style_idx).or_else(|| track.styles.first())?;
+    let rel_ms = eval_ms.saturating_sub(ev.start_ms);
+    let dur_ms = ev.duration_ms.max(0);
+    let segs = parse_text_runs(&ev.text);
+
+    // First pass: capture first-wins event-level overrides (\an/\a, \pos/\move, \org, \fad/\fade) and \q.
+    let mut meta = EventLevelMeta {
+        alignment: None,
+        pos: None,
+        is_positioned: false,
+        org: None,
+        fade_simple: None,
+        fade_complex: None,
+        wrap_style: None,
+    };
+    for seg in &segs {
+        if let TextSegment::Tags(tags) = seg {
+            for t in tags {
+                match t {
+                    OverrideTag::Alignment(an) if meta.alignment.is_none() => {
+                        meta.alignment = Some(*an);
                     }
+                    OverrideTag::Pos(x, y) if !meta.is_positioned => {
+                        meta.pos = Some((*x, *y));
+                        meta.is_positioned = true;
+                    }
+                    OverrideTag::Move {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        t1,
+                        t2,
+                    } if !meta.is_positioned => {
+                        meta.pos = Some(eval_move(*x1, *y1, *x2, *y2, *t1, *t2, rel_ms, dur_ms));
+                        meta.is_positioned = true;
+                    }
+                    OverrideTag::Org(x, y) if meta.org.is_none() => {
+                        meta.org = Some((*x, *y));
+                    }
+                    OverrideTag::FadeSimple(t1, t2)
+                        if meta.fade_simple.is_none() && meta.fade_complex.is_none() =>
+                    {
+                        meta.fade_simple = Some((*t1, *t2));
+                    }
+                    OverrideTag::FadeComplex {
+                        a1,
+                        a2,
+                        a3,
+                        t1,
+                        t2,
+                        t3,
+                        t4,
+                    } if meta.fade_simple.is_none() && meta.fade_complex.is_none() => {
+                        meta.fade_complex = Some((*a1, *a2, *a3, *t1, *t2, *t3, *t4));
+                    }
+                    OverrideTag::WrapStyle(q) => {
+                        meta.wrap_style = Some(*q);
+                    }
+                    _ => {}
                 }
             }
         }
-        let wrap_style = meta.wrap_style.unwrap_or(track.info.wrap_style).clamp(0, 3);
-        let alignment = meta.alignment.unwrap_or(base_style.alignment).clamp(1, 9);
+    }
 
-        // Build inline style table and logical paragraphs split by hard breaks.
-        let mut styles_tbl: Vec<ResolvedStyle> = vec![ResolvedStyle::from(base_style)];
-        let mut cur_style_idx = 0usize;
-        let mut paragraphs: Vec<Vec<StyledChar>> = vec![Vec::new()];
+    let opacity = eval_fade_opacity(meta.fade_simple, meta.fade_complex, rel_ms, dur_ms) as f32;
+    let wrap_style = meta.wrap_style.unwrap_or(track.info.wrap_style).clamp(0, 3);
+    let alignment = meta.alignment.unwrap_or(base_style.alignment).clamp(1, 9);
+    let align_group = ((alignment - 1) / 3) as u8;
 
-        for seg in &segs {
-            match seg {
-                TextSegment::Tags(tags) => {
-                    let mut next = styles_tbl[cur_style_idx].clone();
-                    for t in tags {
-                        next.apply_tag(t, &track.styles, base_style);
+    let mut styles_tbl: Vec<ResolvedStyle> = vec![ResolvedStyle::from(base_style)];
+    let mut cur_style_idx = 0usize;
+    let mut active_clip: Option<EventClip> = None;
+    let mut paragraphs: Vec<Vec<StyledChar>> = vec![Vec::new()];
+    let mut raw_drawings: Vec<RawDrawing> = Vec::new();
+    let mut cur_draw_buf = String::new();
+    let mut cur_draw_style = 0usize;
+    let mut k_cursor_ms = 0i64;
+    let mut k_span_id = 0u32;
+    let mut k_prog = 1.0f32;
+    let mut k_is_sweep = false;
+
+    for seg in &segs {
+        match seg {
+            TextSegment::Tags(tags) => {
+                let prev_draw_mode = styles_tbl[cur_style_idx].drawing_mode;
+                let mut next = styles_tbl[cur_style_idx].clone();
+                for t in tags {
+                    if let OverrideTag::Karaoke { kind, duration_cs } = t {
+                        let d_ms = duration_cs.saturating_mul(10);
+                        k_span_id += 1;
+                        k_prog = eval_karaoke_progress(*kind, k_cursor_ms, d_ms, rel_ms);
+                        k_is_sweep = matches!(kind, KaraokeKind::Sweep);
+                        k_cursor_ms = k_cursor_ms.saturating_add(d_ms);
+                    } else {
+                        next.apply_tag_timed(
+                            t,
+                            &track.styles,
+                            base_style,
+                            rel_ms,
+                            dur_ms,
+                            1.0,
+                            &mut active_clip,
+                            fs_scale,
+                        );
                     }
-                    styles_tbl.push(next);
-                    cur_style_idx = styles_tbl.len() - 1;
                 }
-                TextSegment::HardBreak => paragraphs.push(Vec::new()),
-                TextSegment::SoftBreak => {
-                    if wrap_style == 2 {
-                        paragraphs.push(Vec::new());
-                    } else if styles_tbl[cur_style_idx].drawing_mode == 0 {
-                        paragraphs.last_mut().unwrap().push(StyledChar {
-                            ch: ' ',
-                            style_idx: cur_style_idx,
-                        });
-                    }
+                if prev_draw_mode == 1 && next.drawing_mode != 1 && !cur_draw_buf.trim().is_empty()
+                {
+                    raw_drawings.push(RawDrawing {
+                        commands: std::mem::take(&mut cur_draw_buf),
+                        style_idx: cur_draw_style,
+                    });
                 }
-                TextSegment::HardSpace => {
+                styles_tbl.push(next);
+                cur_style_idx = styles_tbl.len() - 1;
+                if styles_tbl[cur_style_idx].drawing_mode == 1 && prev_draw_mode != 1 {
+                    cur_draw_style = cur_style_idx;
+                }
+            }
+            TextSegment::HardBreak => {
+                if styles_tbl[cur_style_idx].drawing_mode == 0 {
+                    paragraphs.push(Vec::new());
+                }
+            }
+            TextSegment::SoftBreak => {
+                if wrap_style == 2 {
                     if styles_tbl[cur_style_idx].drawing_mode == 0 {
-                        paragraphs.last_mut().unwrap().push(StyledChar {
-                            ch: '\u{00A0}',
-                            style_idx: cur_style_idx,
-                        });
+                        paragraphs.push(Vec::new());
                     }
+                } else if styles_tbl[cur_style_idx].drawing_mode == 0 {
+                    paragraphs.last_mut().unwrap().push(StyledChar {
+                        ch: ' ',
+                        style_idx: cur_style_idx,
+                        karaoke_span_id: k_span_id,
+                        karaoke_prog: k_prog,
+                        karaoke_is_sweep: k_is_sweep,
+                    });
                 }
-                TextSegment::Text(s) => {
-                    if styles_tbl[cur_style_idx].drawing_mode != 0 {
-                        // Drawing mode (\p1+) is rendered in Fase 2.
-                        continue;
+            }
+            TextSegment::HardSpace => {
+                if styles_tbl[cur_style_idx].drawing_mode == 0 {
+                    paragraphs.last_mut().unwrap().push(StyledChar {
+                        ch: '\u{00A0}',
+                        style_idx: cur_style_idx,
+                        karaoke_span_id: k_span_id,
+                        karaoke_prog: k_prog,
+                        karaoke_is_sweep: k_is_sweep,
+                    });
+                }
+            }
+            TextSegment::Text(s) => {
+                let dm = styles_tbl[cur_style_idx].drawing_mode;
+                if dm == 1 {
+                    if cur_draw_buf.is_empty() {
+                        cur_draw_style = cur_style_idx;
                     }
+                    cur_draw_buf.push_str(s);
+                    cur_draw_buf.push(' ');
+                } else if dm == 0 {
                     let para = paragraphs.last_mut().unwrap();
                     for ch in s.chars() {
                         para.push(StyledChar {
                             ch,
                             style_idx: cur_style_idx,
+                            karaoke_span_id: k_span_id,
+                            karaoke_prog: k_prog,
+                            karaoke_is_sweep: k_is_sweep,
                         });
                     }
                 }
             }
         }
+    }
+    if !cur_draw_buf.trim().is_empty() {
+        raw_drawings.push(RawDrawing {
+            commands: cur_draw_buf,
+            style_idx: cur_draw_style,
+        });
+    }
 
-        let ml = if ev.margin_l > 0 { ev.margin_l } else { base_style.margin_l } as f64
-            * fs_scale.scale_x;
-        let mr = if ev.margin_r > 0 { ev.margin_r } else { base_style.margin_r } as f64
-            * fs_scale.scale_x;
-        let mv = if ev.margin_v > 0 { ev.margin_v } else { base_style.margin_v } as f64
-            * fs_scale.scale_y;
-        let (eff_ml, eff_mr, eff_mv) = if cfg.use_margins {
-            (
-                ml + cfg.margins.left as f64,
-                mr + cfg.margins.right as f64,
-                mv + cfg.margins.top as f64,
-            )
-        } else {
-            (ml, mr, mv)
-        };
-        let max_w_px = if meta.pos.is_some() {
-            f32::INFINITY
-        } else {
-            (cfg.frame_w as f64 - eff_ml - eff_mr).max(1.0) as f32
-        };
+    let ml = if ev.margin_l > 0 { ev.margin_l } else { base_style.margin_l } as f64
+        * fs_scale.scale_x;
+    let mr = if ev.margin_r > 0 { ev.margin_r } else { base_style.margin_r } as f64
+        * fs_scale.scale_x;
+    let mv = if ev.margin_v > 0 { ev.margin_v } else { base_style.margin_v } as f64
+        * fs_scale.scale_y;
+    let (eff_ml, eff_mr, eff_mv) = if cfg.use_margins {
+        (
+            ml + cfg.margins.left as f64,
+            mr + cfg.margins.right as f64,
+            mv + cfg.margins.top as f64,
+        )
+    } else {
+        (ml, mr, mv)
+    };
+    let max_w_px = if meta.is_positioned {
+        f32::INFINITY
+    } else {
+        (cfg.frame_w as f64 - eff_ml - eff_mr).max(1.0) as f32
+    };
 
-        let mut visual_lines: Vec<Vec<LogicalGlyph>> = Vec::new();
-        for para in &paragraphs {
-            if para.is_empty() {
+    let (bsx, bsy) = if track.info.scaled_border_and_shadow {
+        (fs_scale.scale_x, fs_scale.scale_y)
+    } else {
+        (1.0, 1.0)
+    };
+
+    let mut visual_lines: Vec<Vec<LogicalGlyph>> = Vec::new();
+    for para in &paragraphs {
+        if para.is_empty() {
+            if !paragraphs.is_empty() && raw_drawings.is_empty() {
                 visual_lines.push(Vec::new());
-                continue;
             }
-            let mut logical = shape_paragraph(
-                lib,
-                para,
-                &styles_tbl,
-                &track.fonts,
-                &fs_scale,
-                cfg.font_scale as f64,
-                track.info.kerning,
-            );
-            annotate_break_opportunities(&mut logical);
-            let mut wrapped = wrap_logical_lines(&logical, wrap_style, max_w_px);
-            for line in &mut wrapped {
-                trim_trailing_ascii_spaces(line);
-                reorder_visual_line(line);
-            }
-            visual_lines.extend(wrapped);
-        }
-
-        if visual_lines.iter().all(Vec::is_empty) {
             continue;
         }
+        let mut logical = shape_paragraph(
+            lib,
+            para,
+            &styles_tbl,
+            &track.fonts,
+            fs_scale,
+            cfg.font_scale as f64,
+            track.info.kerning,
+        );
+        annotate_break_opportunities(&mut logical);
+        let mut wrapped = wrap_logical_lines(&logical, wrap_style, max_w_px);
+        for line in &mut wrapped {
+            trim_trailing_ascii_spaces(line);
+            reorder_visual_line(line);
+        }
+        visual_lines.extend(wrapped);
+    }
 
-        let (bsx, bsy) = if track.info.scaled_border_and_shadow {
-            (fs_scale.scale_x, fs_scale.scale_y)
-        } else {
-            (1.0, 1.0)
+    let has_text = visual_lines.iter().any(|l| !l.is_empty());
+    if !has_text && raw_drawings.is_empty() {
+        return None;
+    }
+
+    let col = (alignment - 1) % 3;
+    let row = (alignment - 1) / 3;
+    let mut est_scale = fs_scale.scale_x.abs().max(fs_scale.scale_y.abs());
+
+    let mut glyphs = Vec::new();
+    let mut line_boxes = Vec::new();
+    let mut drawings = Vec::new();
+    let mut event_bbox: Option<(f32, f32, f32, f32)> = None;
+    let expand_bbox = |bb: &mut Option<(f32, f32, f32, f32)>, x0: f32, y0: f32, x1: f32, y1: f32| {
+        *bb = Some(match *bb {
+            None => (x0, y0, x1, y1),
+            Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+        });
+    };
+
+    let (default_anchor_x, default_anchor_y) = if let Some((px, py)) = meta.pos {
+        ((px * fs_scale.scale_x) as f32, (py * fs_scale.scale_y) as f32)
+    } else {
+        let ax = match col {
+            0 => eff_ml as f32,
+            1 => (eff_ml + (cfg.frame_w as f64 - eff_ml - eff_mr) * 0.5) as f32,
+            _ => (cfg.frame_w as f64 - eff_mr) as f32,
         };
+        let ay = match row {
+            0 => cfg.frame_h as f32 - eff_mv as f32,
+            1 => cfg.frame_h as f32 * 0.5,
+            _ => eff_mv as f32,
+        } + (cfg.line_position * 0.01 * cfg.frame_h as f64) as f32;
+        (ax, ay)
+    };
 
-        // Measure per-line ascent/descent and total block height.
+    if has_text {
         let default_asc_desc = {
             let w = ResolvedStyle::from(base_style).weight();
             lib.resolve_with_embedded(&base_style.font_name, w, base_style.italic, &track.fonts)
@@ -487,8 +905,6 @@ pub fn layout_frame(
         let total_h: f32 = line_metrics.iter().map(|(a, d, _)| a + d).sum::<f32>()
             + line_gap * (line_metrics.len().saturating_sub(1) as f32);
 
-        let col = (alignment - 1) % 3;
-        let row = (alignment - 1) / 3;
         let block_top = if let Some((_, py)) = meta.pos {
             let ay = (py * fs_scale.scale_y) as f32;
             match row {
@@ -505,10 +921,7 @@ pub fn layout_frame(
             base_y + (cfg.line_position * 0.01 * cfg.frame_h as f64) as f32
         };
 
-        let mut glyphs = Vec::new();
-        let mut line_boxes = Vec::new();
         let mut cur_y_top = block_top;
-
         for (line, &(asc_px, desc_px, line_w)) in visual_lines.iter().zip(line_metrics.iter()) {
             let baseline_y = cur_y_top + asc_px;
             let origin_x = if let Some((px, _)) = meta.pos {
@@ -526,6 +939,17 @@ pub fn layout_frame(
                     _ => cfg.frame_w as f32 - eff_mr as f32 - line_w,
                 }
             };
+            let line_bord_y = line
+                .iter()
+                .map(|g| (styles_tbl[g.style_idx].bord_y * bsy) as f32)
+                .fold(0.0f32, f32::max);
+            expand_bbox(
+                &mut event_bbox,
+                origin_x,
+                cur_y_top - line_bord_y,
+                origin_x + line_w,
+                cur_y_top + asc_px + desc_px + line_bord_y,
+            );
 
             if !line.is_empty() {
                 let first_st = &styles_tbl[line[0].style_idx];
@@ -541,15 +965,52 @@ pub fn layout_frame(
                         shadow_color: ass_colour_to_rgba_u32(first_st.back_colour),
                         shad_x_px: (first_st.shad_x * bsx) as f32,
                         shad_y_px: (first_st.shad_y * bsy) as f32,
+                        be: first_st.be,
+                        blur_x_px: (first_st.blur * bsx) as f32,
+                        blur_y_px: (first_st.blur * bsy) as f32,
                     });
                 }
+            }
+
+            // Compute visual [x0, x1] per karaoke span ID on this line for smooth \kf LTR/RTL sweep.
+            let mut k_bounds: HashMap<u32, (f32, f32)> = HashMap::new();
+            let mut pen_measure = Fixed26_6::from_f64(origin_x as f64);
+            for g in line {
+                let gx0 = pen_measure.0 as f32 / 64.0;
+                let gx1 = (pen_measure.0.saturating_add(g.adv_26_6)) as f32 / 64.0;
+                if g.karaoke_span_id != 0 {
+                    k_bounds
+                        .entry(g.karaoke_span_id)
+                        .and_modify(|(mn, mx)| {
+                            *mn = mn.min(gx0);
+                            *mx = mx.max(gx1);
+                        })
+                        .or_insert((gx0, gx1));
+                }
+                pen_measure.0 = pen_measure.0.saturating_add(g.adv_26_6);
             }
 
             let mut pen_x = Fixed26_6::from_f64(origin_x as f64);
             for g in line {
                 let st = &styles_tbl[g.style_idx];
+                est_scale = est_scale
+                    .max((fs_scale.scale_x * st.scale_x / 100.0).abs())
+                    .max((fs_scale.scale_y * st.scale_y / 100.0).abs());
                 let x_px = (pen_x.0 + g.x_off_26_6) as f32 / 64.0;
                 let y_px = baseline_y - g.y_off_px;
+                let (kx0, kx1) = k_bounds
+                    .get(&g.karaoke_span_id)
+                    .copied()
+                    .unwrap_or((x_px, x_px + Fixed26_6(g.adv_26_6).to_f32()));
+                let k_prog = if g.karaoke_span_id == 0 {
+                    1.0
+                } else if g.karaoke_is_sweep {
+                    g.karaoke_prog
+                } else if g.karaoke_prog >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                };
                 glyphs.push(PositionedGlyph {
                     font_id: g.font_id,
                     glyph_id: g.glyph_id,
@@ -561,30 +1022,139 @@ pub fn layout_frame(
                     faux_bold: g.faux_bold,
                     faux_italic: g.faux_italic,
                     fill_color: ass_colour_to_rgba_u32(st.primary_colour),
+                    secondary_color: ass_colour_to_rgba_u32(st.secondary_colour),
                     outline_color: ass_colour_to_rgba_u32(st.outline_colour),
                     shadow_color: ass_colour_to_rgba_u32(st.back_colour),
                     bord_x_px: (st.bord_x * bsx) as f32,
                     bord_y_px: (st.bord_y * bsy) as f32,
                     shad_x_px: (st.shad_x * bsx) as f32,
                     shad_y_px: (st.shad_y * bsy) as f32,
+                    be: st.be,
+                    blur_x_px: (st.blur * bsx) as f32,
+                    blur_y_px: (st.blur * bsy) as f32,
+                    frx: st.frx,
+                    fry: st.fry,
+                    frz: st.frz,
+                    fax: st.fax,
+                    fay: st.fay,
                     border_style: st.border_style,
                     underline: st.underline,
                     strike_out: st.strike_out,
                     adv_px: Fixed26_6(g.adv_26_6).to_f32(),
                     asc_px: g.asc_px,
                     desc_px: g.desc_px,
+                    karaoke_prog: k_prog,
+                    karaoke_rtl: g.bidi_level % 2 == 1,
+                    karaoke_x0: kx0,
+                    karaoke_x1: kx1,
                 });
                 pen_x.0 = pen_x.0.saturating_add(g.adv_26_6);
             }
-
             cur_y_top += asc_px + desc_px + line_gap;
         }
-
-        if !glyphs.is_empty() || !line_boxes.is_empty() {
-            out.events.push(PositionedEvent { glyphs, line_boxes });
-        }
     }
-    out
+
+    for rd in raw_drawings {
+        let st = &styles_tbl[rd.style_idx];
+        let sx = fs_scale.scale_x * (st.scale_x / 100.0);
+        let sy = fs_scale.scale_y * (st.scale_y / 100.0);
+        est_scale = est_scale.max(sx.abs()).max(sy.abs());
+        let pbo_y = st.pbo * sy;
+        let probe = parse_drawing_commands(&rd.commands, sx, sy, 0.0, 0.0);
+        if probe.elements().is_empty() {
+            continue;
+        }
+        let bb = probe.bounding_box();
+        let dw = bb.width().max(0.0) as f32;
+        let dh = bb.height().max(0.0) as f32;
+        let shift_x = bb.x0.max(0.0) as f32;
+        let shift_y = bb.y0.max(0.0) as f32;
+        let dx = match col {
+            0 => default_anchor_x - shift_x,
+            1 => default_anchor_x - dw * 0.5 - shift_x,
+            _ => default_anchor_x - dw - shift_x,
+        };
+        let dy = match row {
+            0 => default_anchor_y - dh - shift_y + pbo_y as f32,
+            1 => default_anchor_y - dh * 0.5 - shift_y + (pbo_y * 0.5) as f32,
+            _ => default_anchor_y - shift_y,
+        };
+        expand_bbox(&mut event_bbox, dx + bb.x0 as f32, dy + bb.y0 as f32, dx + bb.x1 as f32, dy + bb.y1 as f32);
+        drawings.push(PositionedDrawing {
+            commands: rd.commands,
+            x_px: dx,
+            y_px: dy,
+            scale_x: sx as f32,
+            scale_y: sy as f32,
+            fill_color: ass_colour_to_rgba_u32(st.primary_colour),
+            outline_color: ass_colour_to_rgba_u32(st.outline_colour),
+            shadow_color: ass_colour_to_rgba_u32(st.back_colour),
+            bord_x_px: (st.bord_x * bsx) as f32,
+            bord_y_px: (st.bord_y * bsy) as f32,
+            shad_x_px: (st.shad_x * bsx) as f32,
+            shad_y_px: (st.shad_y * bsy) as f32,
+            be: st.be,
+            blur_x_px: (st.blur * bsx) as f32,
+            blur_y_px: (st.blur * bsy) as f32,
+            frx: st.frx,
+            fry: st.fry,
+            frz: st.frz,
+            fax: st.fax,
+            fay: st.fay,
+            border_style: st.border_style,
+        });
+    }
+
+    if glyphs.is_empty() && line_boxes.is_empty() && drawings.is_empty() {
+        return None;
+    }
+
+    let (org_x, org_y) = if let Some((ox, oy)) = meta.org {
+        ((ox * fs_scale.scale_x) as f32, (oy * fs_scale.scale_y) as f32)
+    } else if meta.pos.is_some() {
+        (default_anchor_x, default_anchor_y)
+    } else if let Some((bx0, by0, bx1, by1)) = event_bbox {
+        let ox = match col {
+            0 => bx0,
+            1 => (bx0 + bx1) * 0.5,
+            _ => bx1,
+        };
+        let oy = match row {
+            0 => by1,
+            1 => (by0 + by1) * 0.5,
+            _ => by0,
+        };
+        (ox, oy)
+    } else {
+        (default_anchor_x, default_anchor_y)
+    };
+
+    // Camera distance calibrated against libass 0.17.1 (312.5 in PlayResY=720 frame coords).
+    let z_cam = 312.5 * fs_scale.scale_y;
+    let near_plane = 10.0 * fs_scale.scale_y;
+
+    Some(BuiltEvent {
+        positioned: PositionedEvent {
+            glyphs,
+            line_boxes,
+            drawings,
+            opacity,
+            clip: active_clip,
+            org_x,
+            org_y,
+            z_cam,
+            near_plane,
+            est_scale,
+        },
+        bbox: event_bbox,
+        align_group,
+        is_positioned: meta.is_positioned,
+        margin_v: eff_mv as f32,
+        layer: ev.layer,
+        start_ms: ev.start_ms,
+        end_ms: ev.start_ms.saturating_add(ev.duration_ms),
+        is_active_now,
+    })
 }
 
 fn shape_paragraph(
@@ -605,9 +1175,8 @@ fn shape_paragraph(
         byte_pos += sc.ch.len_utf8();
     }
 
-    // Resolve font per character so CJK/Arabic/Latin mix cleanly without breaking shaping runs on color.
-    struct ResolvedChar {
-        ch: char,
+    struct ResolvedChar<'a> {
+        sc: &'a StyledChar,
         style_idx: usize,
         level: u8,
         font_id: FontId,
@@ -629,7 +1198,7 @@ fn shape_paragraph(
         let (fid, actual_w, actual_it) =
             lib.fallback_for_char(prim_id, sc.ch, req_w, req_it, embedded);
         rchars.push(ResolvedChar {
-            ch: sc.ch,
+            sc,
             style_idx: sc.style_idx,
             level: lvl,
             font_id: fid,
@@ -640,8 +1209,6 @@ fn shape_paragraph(
         });
     }
 
-    // Split shaping runs ONLY on (font_id, font_size, spacing, bidi_level, faux_bold, faux_italic).
-    // Color/alpha overrides do NOT break cursive Arabic shaping.
     let mut out = Vec::with_capacity(rchars.len());
     let mut start = 0usize;
     while start < rchars.len() {
@@ -692,14 +1259,12 @@ fn shape_paragraph(
         let mut byte_to_char_idx = Vec::with_capacity(run.len());
         for (i, rc) in run.iter().enumerate() {
             byte_to_char_idx.push((run_str.len(), i));
-            run_str.push(rc.ch);
+            run_str.push(rc.sc.ch);
         }
         let rtl = key.3 % 2 == 1;
-        if let Some(mut shaped) = shape_run(Arc::clone(&bytes), face_index, &run_str, rtl, kerning) {
+        if let Some(mut shaped) = shape_run(Arc::clone(&bytes), face_index, &run_str, rtl, kerning)
+        {
             if rtl {
-                // harfrust emits RTL runs already in visual LTR order; flip back to
-                // logical order so wrapping, trimming, and UAX #9 L2 work without
-                // double-reversing cursive Arabic glyphs.
                 shaped.reverse();
             }
             for g in shaped {
@@ -711,8 +1276,8 @@ fn shape_paragraph(
                     .unwrap_or(0);
                 let rc = &run[ci];
                 out.push(LogicalGlyph {
-                    ch: rc.ch,
-                    is_ascii_space: rc.ch == ' ',
+                    ch: rc.sc.ch,
+                    is_ascii_space: rc.sc.ch == ' ',
                     font_id: key.0,
                     glyph_id: g.glyph_id,
                     adv_26_6: Fixed26_6::from_f64(g.x_advance as f64 * upem_to_px_x + spacing_px).0,
@@ -728,6 +1293,9 @@ fn shape_paragraph(
                     style_idx: rc.style_idx,
                     bidi_level: key.3,
                     break_after: false,
+                    karaoke_span_id: rc.sc.karaoke_span_id,
+                    karaoke_prog: rc.sc.karaoke_prog,
+                    karaoke_is_sweep: rc.sc.karaoke_is_sweep,
                 });
             }
         }
@@ -842,8 +1410,22 @@ mod tests {
             ..Default::default()
         };
         let mut st = ResolvedStyle::from(&def);
-        st.apply_tag(&OverrideTag::Colour { index: 1, bgr: 0x0000FF }, &[def.clone(), alt.clone()], &def);
-        st.apply_tag(&OverrideTag::Alpha { index: 1, alpha: 0x40 }, &[def.clone(), alt.clone()], &def);
+        st.apply_tag(
+            &OverrideTag::Colour {
+                index: 1,
+                bgr: 0x0000FF,
+            },
+            &[def.clone(), alt.clone()],
+            &def,
+        );
+        st.apply_tag(
+            &OverrideTag::Alpha {
+                index: 1,
+                alpha: 0x40,
+            },
+            &[def.clone(), alt.clone()],
+            &def,
+        );
         assert_eq!(st.primary_colour, 0x4000_00FF);
         st.apply_tag(&OverrideTag::Reset(Some("Alt".into())), &[def.clone(), alt], &def);
         assert_eq!(st.primary_colour, 0x0000_FF00);

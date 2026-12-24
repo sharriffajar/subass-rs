@@ -61,3 +61,67 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+[[fixture]]
+name = "09_drawing_p1_spline"
+file = "09_drawing_p1_spline.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "10_transform_3d_org"
+file = "10_transform_3d_org.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "11_anim_t_move_fad"
+file = "11_anim_t_move_fad.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1500]
+
+[[fixture]]
+name = "12_blur_be_large_sigma"
+file = "12_blur_be_large_sigma.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "13_clip_rect_vector"
+file = "13_clip_rect_vector.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "14_karaoke_k_kf_rtl"
+file = "14_karaoke_k_kf_rtl.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1400]
+
+[[fixture]]
+name = "15_collisions_normal"
+file = "15_collisions_normal.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "16_heavy_typeset_combo"
+file = "16_heavy_typeset_combo.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1800]
