@@ -1,0 +1,320 @@
+//! Targeted Fase 3 caching: pre-layout structural frame digest (`ChangeKind::Unchanged`),
+//! bounded byte-accounted `OutlineCache` (16 MiB default), and `EventLayerCache` (32 MiB default).
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+
+use kurbo::BezPath;
+
+use crate::fonts::FontId;
+use crate::parser::{EventData, ParsedTrack};
+use crate::{RenderConfig, RenderedImage};
+
+/// Fast non-cryptographic FNV-1a 64-bit hasher for deterministic structural digests.
+#[derive(Clone, Copy)]
+pub struct FxHasher64(u64);
+
+impl Default for FxHasher64 {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FxHasher64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// Returns true if an event's text contains any time-varying animation/karaoke override tags.
+#[inline]
+pub fn event_has_time_tags(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            match bytes[i + 1] {
+                b't' | b'k' | b'K' => return true,
+                b'm' if bytes.get(i + 1..i + 5) == Some(b"move") => return true,
+                b'f' if bytes.get(i + 1..i + 4) == Some(b"fad") => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Compute a structural digest of everything affecting the rendered frame at `now_ms`.
+///
+/// Only events with time-varying tags (`\t`, `\move`, `\fad`, `\fade`, `\k`, `\kf`, `\K`)
+/// include `now_ms - ev.start_ms` in the digest, so static dialogue stays `Unchanged`
+/// across timestamps while the same active event set remains visible.
+pub fn compute_frame_digest(
+    font_generation: u64,
+    cfg: &RenderConfig,
+    track: &ParsedTrack,
+    now_ms: i64,
+) -> u64 {
+    let mut h = FxHasher64::default();
+    font_generation.hash(&mut h);
+    cfg.frame_w.hash(&mut h);
+    cfg.frame_h.hash(&mut h);
+    cfg.storage_w.hash(&mut h);
+    cfg.storage_h.hash(&mut h);
+    cfg.par.to_bits().hash(&mut h);
+    cfg.dar.to_bits().hash(&mut h);
+    cfg.sar.to_bits().hash(&mut h);
+    (cfg.aspect_mode as u8).hash(&mut h);
+    cfg.font_scale.to_bits().hash(&mut h);
+    cfg.line_spacing.to_bits().hash(&mut h);
+    cfg.line_position.to_bits().hash(&mut h);
+    cfg.use_margins.hash(&mut h);
+    cfg.margins.top.hash(&mut h);
+    cfg.margins.bottom.hash(&mut h);
+    cfg.margins.left.hash(&mut h);
+    cfg.margins.right.hash(&mut h);
+
+    track.info.play_res_x.hash(&mut h);
+    track.info.play_res_y.hash(&mut h);
+    track.info.layout_res_x.hash(&mut h);
+    track.info.layout_res_y.hash(&mut h);
+    track.info.wrap_style.hash(&mut h);
+    track.info.scaled_border_and_shadow.hash(&mut h);
+    track.info.kerning.hash(&mut h);
+    track.fonts.len().hash(&mut h);
+
+    let mut active_count = 0usize;
+    for (idx, ev) in track.events.iter().enumerate() {
+        let end_ms = ev.start_ms.saturating_add(ev.duration_ms);
+        if ev.start_ms <= now_ms && now_ms < end_ms {
+            active_count += 1;
+            hash_event(&mut h, idx, ev, now_ms);
+            if let Some(st) = track.styles.get(ev.style_idx) {
+                hash_style(&mut h, st);
+            }
+        }
+    }
+    active_count.hash(&mut h);
+    h.finish()
+}
+
+fn hash_event(h: &mut FxHasher64, idx: usize, ev: &EventData, now_ms: i64) {
+    idx.hash(h);
+    ev.read_order.hash(h);
+    ev.layer.hash(h);
+    ev.style_idx.hash(h);
+    ev.margin_l.hash(h);
+    ev.margin_r.hash(h);
+    ev.margin_v.hash(h);
+    ev.text.hash(h);
+    if event_has_time_tags(&ev.text) {
+        ev.start_ms.hash(h);
+        ev.duration_ms.hash(h);
+        now_ms.saturating_sub(ev.start_ms).hash(h);
+    }
+}
+
+fn hash_style(h: &mut FxHasher64, st: &crate::parser::StyleData) {
+    st.font_name.hash(h);
+    st.font_size.to_bits().hash(h);
+    st.primary_colour.hash(h);
+    st.secondary_colour.hash(h);
+    st.outline_colour.hash(h);
+    st.back_colour.hash(h);
+    st.bold.hash(h);
+    st.italic.hash(h);
+    st.underline.hash(h);
+    st.strike_out.hash(h);
+    st.scale_x.to_bits().hash(h);
+    st.scale_y.to_bits().hash(h);
+    st.spacing.to_bits().hash(h);
+    st.angle.to_bits().hash(h);
+    st.border_style.hash(h);
+    st.outline.to_bits().hash(h);
+    st.shadow.to_bits().hash(h);
+    st.alignment.hash(h);
+    st.margin_l.hash(h);
+    st.margin_r.hash(h);
+    st.margin_v.hash(h);
+}
+
+/// Generic byte-accounted FIFO/LRU cache with explicit maximum byte budget.
+pub struct ByteLruCache<K, V> {
+    map: HashMap<K, (V, usize)>,
+    order: VecDeque<K>,
+    used_bytes: usize,
+    max_bytes: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            used_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    pub fn set_limit(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict();
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        if self.map.contains_key(key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.clone());
+            self.map.get(key).map(|(v, _)| v)
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: K, val: V, bytes: usize) {
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, old_b)) = self.map.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_b);
+            self.order.retain(|k| k != &key);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.order.push_back(key.clone());
+        self.map.insert(key, (val, bytes));
+        self.evict();
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    fn evict(&mut self) {
+        while self.used_bytes > self.max_bytes
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some((_, b)) = self.map.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(b);
+            }
+        }
+    }
+}
+
+/// Key for un-translated glyph outline curves cached inside `OutlineCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OutlineKey {
+    pub font_generation: u64,
+    pub font_id: FontId,
+    pub glyph_id: u16,
+    pub size_26_6: i32,
+    pub scale_x_q: i32,
+    pub scale_y_q: i32,
+    pub faux_flags: u8,
+}
+
+/// Key for 2D rasterized glyph/event layer cache entries.
+pub type BitmapCache = ByteLruCache<u64, Vec<RenderedImage>>;
+pub type OutlineCache = ByteLruCache<OutlineKey, BezPath>;
+
+/// Renderer-owned caches bounded by `RenderConfig.{outline_cache_bytes, glyph_cache_bytes}`.
+pub struct RenderCaches {
+    pub font_generation: u64,
+    pub last_digest: Option<u64>,
+    pub outlines: OutlineCache,
+    pub bitmaps: BitmapCache,
+}
+
+impl RenderCaches {
+    pub fn new(outline_limit: usize, bitmap_limit: usize) -> Self {
+        Self {
+            font_generation: 0,
+            last_digest: None,
+            outlines: ByteLruCache::new(outline_limit),
+            bitmaps: ByteLruCache::new(bitmap_limit),
+        }
+    }
+
+    pub fn sync_generation(&mut self, font_gen: u64) {
+        if self.font_generation != font_gen {
+            self.font_generation = font_gen;
+            self.last_digest = None;
+            self.outlines.clear();
+            self.bitmaps.clear();
+        }
+    }
+
+    pub fn set_limits(&mut self, outline_limit: usize, bitmap_limit: usize) {
+        self.outlines.set_limit(outline_limit);
+        self.bitmaps.set_limit(bitmap_limit);
+    }
+
+    pub fn clear(&mut self) {
+        self.last_digest = None;
+        self.outlines.clear();
+        self.bitmaps.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_script;
+
+    #[test]
+    fn static_dialogue_digest_stable_across_timestamps() {
+        let ass = b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Static line\n";
+        let track = parse_script(ass);
+        let cfg = RenderConfig {
+            frame_w: 1920,
+            frame_h: 1080,
+            ..Default::default()
+        };
+        let d1 = compute_frame_digest(1, &cfg, &track, 1000);
+        let d2 = compute_frame_digest(1, &cfg, &track, 1500);
+        assert_eq!(d1, d2);
+        let d3 = compute_frame_digest(2, &cfg, &track, 1500);
+        assert_ne!(d1, d3);
+    }
+
+    #[test]
+    fn dynamic_event_digest_changes_with_time() {
+        let ass = b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\fad(500,500)}Fade\n";
+        let track = parse_script(ass);
+        let cfg = RenderConfig {
+            frame_w: 1920,
+            frame_h: 1080,
+            ..Default::default()
+        };
+        assert_ne!(
+            compute_frame_digest(1, &cfg, &track, 100),
+            compute_frame_digest(1, &cfg, &track, 200)
+        );
+    }
+
+    #[test]
+    fn byte_lru_evicts_oldest_under_budget() {
+        let mut c: ByteLruCache<u32, u32> = ByteLruCache::new(10);
+        c.insert(1, 10, 6);
+        c.insert(2, 20, 6);
+        assert!(c.get(&1).is_none());
+        assert_eq!(c.get(&2), Some(&20));
+        c.insert(3, 30, 100);
+        assert!(c.get(&3).is_none());
+    }
+}

@@ -1,3 +1,4 @@
+mod bench;
 mod metrics;
 mod ref_libass;
 
@@ -40,34 +41,66 @@ struct ReportRow {
     passed: bool,
 }
 
-fn parse_args() -> (PathBuf, PathBuf, bool, bool) {
-    let mut fixtures = PathBuf::from("fixtures");
-    let mut out = PathBuf::from("target/diff");
-    let mut save_all = false;
-    let mut report_only = false;
+struct CliArgs {
+    fixtures: PathBuf,
+    out: PathBuf,
+    save_all: bool,
+    report_only: bool,
+    bench: bool,
+    no_cache: bool,
+    category: Option<String>,
+}
+
+fn parse_args() -> CliArgs {
+    let mut cli = CliArgs {
+        fixtures: PathBuf::from("fixtures"),
+        out: PathBuf::from("target/diff"),
+        save_all: false,
+        report_only: false,
+        bench: false,
+        no_cache: false,
+        category: None,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fixtures" => {
                 if let Some(v) = args.next() {
-                    fixtures = PathBuf::from(v);
+                    cli.fixtures = PathBuf::from(v);
                 }
             }
             "--out" => {
                 if let Some(v) = args.next() {
-                    out = PathBuf::from(v);
+                    cli.out = PathBuf::from(v);
                 }
             }
-            "--save-all" => save_all = true,
-            "--report-only" => report_only = true,
+            "--category" => {
+                cli.category = args.next();
+            }
+            "--save-all" => cli.save_all = true,
+            "--report-only" => cli.report_only = true,
+            "--bench" => cli.bench = true,
+            "--no-cache" => cli.no_cache = true,
             _ => {}
         }
     }
-    (fixtures, out, save_all, report_only)
+    cli
 }
 
 fn main() -> ExitCode {
-    let (fixtures_dir, out_dir, save_all, report_only) = parse_args();
+    let cli = parse_args();
+    if cli.bench {
+        let ok = bench::run_bench(&cli.fixtures, !cli.no_cache, cli.category.as_deref());
+        return if ok || cli.report_only || cli.no_cache {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let fixtures_dir = cli.fixtures;
+    let out_dir = cli.out;
+    let save_all = cli.save_all;
+    let report_only = cli.report_only;
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("failed to create {}: {e}", out_dir.display());
         return ExitCode::FAILURE;

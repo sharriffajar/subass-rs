@@ -42,12 +42,59 @@ pub struct FontFace {
     pub cmap_ranges: OnceLock<Vec<(u32, u32)>>,
 }
 
+struct OsFontCache {
+    map: HashMap<FontId, Arc<[u8]>>,
+    order: std::collections::VecDeque<FontId>,
+    used_bytes: usize,
+}
+
+impl OsFontCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            used_bytes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
+    fn get(&self, id: &FontId) -> Option<Arc<[u8]>> {
+        self.map.get(id).cloned()
+    }
+
+    fn insert(&mut self, id: FontId, data: Arc<[u8]>, max_bytes: usize) {
+        let len = data.len();
+        if max_bytes == 0 || len > max_bytes {
+            return;
+        }
+        if let Some(prev) = self.map.remove(&id) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.len());
+            self.order.retain(|k| k != &id);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(len);
+        self.order.push_back(id);
+        self.map.insert(id, data);
+        while self.used_bytes > max_bytes
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(old) = self.map.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(old.len());
+            }
+        }
+    }
+}
+
 /// Shared pure-Rust font library (no `libfontconfig`, no `unsafe`).
 pub struct Library {
     pub cfg: LibraryConfig,
     pub font_generation: u64,
     faces: Vec<FontFace>,
-    os_bytes: RwLock<HashMap<FontId, Arc<[u8]>>>,
+    os_bytes: RwLock<OsFontCache>,
     mem_bytes: HashMap<FontId, Arc<[u8]>>,
     mem_total_bytes: usize,
 }
@@ -58,7 +105,7 @@ impl Library {
             cfg,
             font_generation: 1,
             faces: Vec::new(),
-            os_bytes: RwLock::new(HashMap::new()),
+            os_bytes: RwLock::new(OsFontCache::new()),
             mem_bytes: HashMap::new(),
             mem_total_bytes: 0,
         };
@@ -285,13 +332,13 @@ impl Library {
         if let Ok(guard) = self.os_bytes.read()
             && let Some(cached) = guard.get(&id)
         {
-            return Some((Arc::clone(cached), face.face_index));
+            return Some((cached, face.face_index));
         }
         let path = face.path.as_ref()?;
         let data = fs::read(path).ok()?;
         let arc: Arc<[u8]> = Arc::from(data);
         if let Ok(mut guard) = self.os_bytes.write() {
-            guard.insert(id, Arc::clone(&arc));
+            guard.insert(id, Arc::clone(&arc), self.cfg.max_os_font_bytes);
         }
         Some((arc, face.face_index))
     }

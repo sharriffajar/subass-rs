@@ -69,10 +69,22 @@ pub fn rasterize_frame(
     let mut images = Vec::new();
     for ev in &frame.events {
         if ev.opacity > 0.0 {
-            rasterize_event(lib, ev, embedded, cfg, &mut images);
+            rasterize_single_event(lib, ev, embedded, cfg, None, &mut images);
         }
     }
     images
+}
+
+/// Rasterize one laid-out event, optionally reading/populating `OutlineCache`.
+pub fn rasterize_single_event(
+    lib: &Library,
+    ev: &PositionedEvent,
+    embedded: &[EmbeddedFont],
+    cfg: &RenderConfig,
+    outline_cache: Option<&mut crate::cache::OutlineCache>,
+    out: &mut Vec<RenderedImage>,
+) {
+    rasterize_event(lib, ev, embedded, cfg, outline_cache, out);
 }
 
 fn alloc_mask(w: u32, h: u32) -> Option<Mask> {
@@ -257,6 +269,7 @@ fn rasterize_event(
     ev: &PositionedEvent,
     embedded: &[EmbeddedFont],
     cfg: &RenderConfig,
+    mut outline_cache: Option<&mut crate::cache::OutlineCache>,
     out: &mut Vec<RenderedImage>,
 ) {
     if !ev.line_boxes.is_empty() {
@@ -380,51 +393,72 @@ fn rasterize_event(
     };
 
     for g in &ev.glyphs {
-        let Some((bytes, face_index)) = lib.font_bytes_with_embedded(g.font_id, embedded) else {
-            continue;
+        let faux_flags = (u8::from(g.faux_bold)) | (u8::from(g.faux_italic) << 1);
+        let okey = crate::cache::OutlineKey {
+            font_generation: lib.font_generation,
+            font_id: g.font_id,
+            glyph_id: g.glyph_id,
+            size_26_6: (g.size_px * 64.0).round() as i32,
+            scale_x_q: (g.scale_x * 64.0).round() as i32,
+            scale_y_q: (g.scale_y * 64.0).round() as i32,
+            faux_flags,
         };
-        let Ok(font) = FontRef::from_index(&bytes, face_index) else {
-            continue;
-        };
-        let outlines = font.outline_glyphs();
-        let mut g_path = BezPath::new();
-        if let Some(outline) = outlines.get(GlyphId::new(g.glyph_id as u32)) {
-            let mut pen = KurboPen(BezPath::new());
-            let settings = DrawSettings::unhinted(Size::new(g.size_px), LocationRef::default());
-            if outline.draw(settings, &mut pen).is_ok() {
-                // skrifa emits Y-up; flip Y-down first, then apply faux italic skew (-0.21) at y=0.
-                let mut xf = kurbo::Affine::new([
-                    g.scale_x as f64,
-                    0.0,
-                    0.0,
-                    -(g.scale_y as f64),
-                    0.0,
-                    0.0,
-                ]);
-                if g.faux_italic {
-                    xf = kurbo::Affine::skew(-0.21, 0.0) * xf;
-                }
-                xf = kurbo::Affine::translate((g.x_px as f64, g.y_px as f64)) * xf;
-                let mut p = pen.0;
-                p.apply_affine(xf);
-                g_path.extend(p);
-            }
-        }
-
-        if g.faux_bold
-            && !g_path.elements().is_empty()
-            && let Some(sk) = kurbo_to_tiny_skia(&g_path)
+        let mut g_path = if let Some(cached) =
+            outline_cache.as_deref_mut().and_then(|c| c.get(&okey))
         {
-            let stroke = Stroke {
-                width: (g.size_px * 0.05).max(0.5),
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
+            cached.clone()
+        } else {
+            let Some((bytes, face_index)) = lib.font_bytes_with_embedded(g.font_id, embedded)
+            else {
+                continue;
             };
-            if let Some(expanded) = sk.stroke(&stroke, 1.0) {
-                append_tiny_skia_to_kurbo(&expanded, &mut g_path);
+            let Ok(font) = FontRef::from_index(&bytes, face_index) else {
+                continue;
+            };
+            let outlines = font.outline_glyphs();
+            let mut local = BezPath::new();
+            if let Some(outline) = outlines.get(GlyphId::new(g.glyph_id as u32)) {
+                let mut pen = KurboPen(BezPath::new());
+                let settings = DrawSettings::unhinted(Size::new(g.size_px), LocationRef::default());
+                if outline.draw(settings, &mut pen).is_ok() {
+                    // skrifa emits Y-up; flip Y-down first, then apply faux italic skew (-0.21) at y=0.
+                    let mut xf = kurbo::Affine::new([
+                        g.scale_x as f64,
+                        0.0,
+                        0.0,
+                        -(g.scale_y as f64),
+                        0.0,
+                        0.0,
+                    ]);
+                    if g.faux_italic {
+                        xf = kurbo::Affine::skew(-0.21, 0.0) * xf;
+                    }
+                    let mut p = pen.0;
+                    p.apply_affine(xf);
+                    local.extend(p);
+                }
             }
-        }
+            if g.faux_bold
+                && !local.elements().is_empty()
+                && let Some(sk) = kurbo_to_tiny_skia(&local)
+            {
+                let stroke = Stroke {
+                    width: (g.size_px * 0.05).max(0.5),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                if let Some(expanded) = sk.stroke(&stroke, 1.0) {
+                    append_tiny_skia_to_kurbo(&expanded, &mut local);
+                }
+            }
+            if let Some(cache) = outline_cache.as_deref_mut() {
+                let approx_bytes = local.elements().len() * 56 + 64;
+                cache.insert(okey, local.clone(), approx_bytes);
+            }
+            local
+        };
+        g_path.apply_affine(kurbo::Affine::translate((g.x_px as f64, g.y_px as f64)));
 
         let thick = (g.size_px * 0.05).max(1.0);
         if g.underline && g.adv_px > 0.0 {
@@ -563,53 +597,11 @@ fn rasterize_event(
     fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
     let fill_all_data = fill_all_mask.data();
 
-    // 1. Emit Shadow layers (2).
-    for ((color, sx_q, sy_q, bx_q, by_q, be, blur_q), (bez, has_bord)) in shadow_groups {
-        let Some(path) = kurbo_to_tiny_skia(&bez) else {
-            continue;
-        };
-        let Some(mut m) = alloc_mask(w, h) else {
-            continue;
-        };
-        if has_bord {
-            let bx = bx_q as f32 / 64.0;
-            let by = by_q as f32 / 64.0;
-            if let Some(stroked) = stroke_path_anisotropic(&path, bx, by) {
-                m.fill_path(&stroked, FillRule::Winding, true, tx);
-            }
-        } else {
-            m.fill_path(&path, FillRule::Winding, true, tx);
-        }
-        let sx = (sx_q as f32 / 64.0).round() as i32;
-        let sy = (sy_q as f32 / 64.0).round() as i32;
-        let Some(mut buf) = alloc_zero_vec(w as usize * h as usize) else {
-            continue;
-        };
-        let src = m.data();
-        for row in 0..h as i32 {
-            let sr = row - sy;
-            if sr < 0 || sr >= h as i32 {
-                continue;
-            }
-            for col in 0..w as i32 {
-                let sc = col - sx;
-                if sc < 0 || sc >= w as i32 {
-                    continue;
-                }
-                buf[(row as u32 * w + col as u32) as usize] =
-                    src[(sr as u32 * w + sc as u32) as usize];
-            }
-        }
-        apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
-        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Shadow, ev, cfg);
-    }
-
-    // 2. Emit Outline layers (1) with unconditional fill coverage subtraction.
-    for ((color, bx_q, by_q, be, blur_q), bez) in outline_groups {
-        if (color & 0xFF) >= 0xFF {
-            continue;
-        }
-        let Some(path) = kurbo_to_tiny_skia(&bez) else {
+    // Pre-rasterize & blur each unique outline group once so matching shadows can reuse the mask.
+    let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
+    for (okey, bez) in &outline_groups {
+        let (_, bx_q, by_q, be, blur_q) = *okey;
+        let Some(path) = kurbo_to_tiny_skia(bez) else {
             continue;
         };
         let bx = bx_q as f32 / 64.0;
@@ -621,22 +613,98 @@ fn rasterize_event(
             continue;
         };
         m.fill_path(&stroked, FillRule::Winding, true, tx);
-        let mut buf: Vec<u8> = if be == 0 && blur_q == 0 {
-            m.data()
+        let mut buf = m.data().to_vec();
+        apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+        rendered_outlines.insert(*okey, buf);
+    }
+
+    // 1. Emit Shadow layers (2).
+    for ((color, sx_q, sy_q, bx_q, by_q, be, blur_q), (bez, has_bord)) in shadow_groups {
+        let sx = (sx_q as f32 / 64.0).round() as i32;
+        let sy = (sy_q as f32 / 64.0).round() as i32;
+        // Fast path: reuse already-stroked & blurred outline mask when a single matching outline exists.
+        let reused = if has_bord {
+            rendered_outlines
                 .iter()
-                .zip(fill_all_data.iter())
-                .map(|(&oa, &fa)| oa.saturating_sub(fa))
-                .collect()
+                .find(|(k, _)| k.1 == bx_q && k.2 == by_q && k.3 == be && k.4 == blur_q)
+                .map(|(_, b)| b)
         } else {
+            None
+        };
+        let owned_src: Vec<u8>;
+        let src_buf: &[u8] = if let Some(b) = reused
+            && outline_groups.len() == 1
+        {
+            b.as_slice()
+        } else {
+            let Some(path) = kurbo_to_tiny_skia(&bez) else {
+                continue;
+            };
+            let Some(mut m) = alloc_mask(w, h) else {
+                continue;
+            };
+            if has_bord {
+                let bx = bx_q as f32 / 64.0;
+                let by = by_q as f32 / 64.0;
+                if let Some(stroked) = stroke_path_anisotropic(&path, bx, by) {
+                    m.fill_path(&stroked, FillRule::Winding, true, tx);
+                }
+            } else {
+                m.fill_path(&path, FillRule::Winding, true, tx);
+            }
             let mut b = m.data().to_vec();
             apply_blur_pair(&mut b, w as usize, h as usize, be, blur_q as f64 / 64.0);
-            for (oa, &fa) in b.iter_mut().zip(fill_all_data.iter()) {
-                *oa = oa.saturating_sub(fa);
-            }
-            b
+            owned_src = b;
+            owned_src.as_slice()
         };
+
+        let Some(mut buf) = alloc_zero_vec(w as usize * h as usize) else {
+            continue;
+        };
+        let wu = w as usize;
+        let hi = h as i32;
+        let wi = w as i32;
+        for row in 0..hi {
+            let sr = row - sy;
+            if sr < 0 || sr >= hi {
+                continue;
+            }
+            let src_row = sr as usize * wu;
+            let dst_row = row as usize * wu;
+            let (c_start, c_end) = (sx.max(0), (wi + sx).min(wi));
+            if c_end > c_start {
+                let len = (c_end - c_start) as usize;
+                let sc = (c_start - sx) as usize;
+                let dc = c_start as usize;
+                buf[dst_row + dc..dst_row + dc + len]
+                    .copy_from_slice(&src_buf[src_row + sc..src_row + sc + len]);
+            }
+        }
+        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Shadow, ev, cfg);
+    }
+
+    // 2. Emit Outline layers (1) with unconditional fill coverage subtraction.
+    for (okey, mut buf) in rendered_outlines {
+        let color = okey.0;
+        if (color & 0xFF) >= 0xFF {
+            continue;
+        }
+        for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
+            *oa = oa.saturating_sub(fa);
+        }
         if buf.iter().any(|&a| a > 0) {
-            finalize_and_emit(out, x0, y0, w, h, std::mem::take(&mut buf), color, ImageKind::Outline, ev, cfg);
+            finalize_and_emit(
+                out,
+                x0,
+                y0,
+                w,
+                h,
+                buf,
+                color,
+                ImageKind::Outline,
+                ev,
+                cfg,
+            );
         }
     }
 
