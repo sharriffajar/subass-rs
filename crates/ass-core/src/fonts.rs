@@ -614,41 +614,55 @@ fn compute_dir_signature(dirs: &[PathBuf]) -> String {
     format!("v1|{}", entries.join(";"))
 }
 
+fn system_font_dirs_for(
+    os: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    match os {
+        "linux" => {
+            let mut dirs = vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+            ];
+            if let Some(xdg) = env("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(xdg).join("fonts"));
+            } else if let Some(home) = env("HOME").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
+                dirs.push(PathBuf::from(home).join(".fonts"));
+            }
+            dirs
+        }
+        "macos" => {
+            let mut dirs = vec![
+                PathBuf::from("/System/Library/Fonts"),
+                PathBuf::from("/Library/Fonts"),
+            ];
+            if let Some(home) = env("HOME").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(home).join("Library/Fonts"));
+            }
+            dirs
+        }
+        "windows" => {
+            let windir = env("WINDIR")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "C:\\Windows".to_string());
+            vec![PathBuf::from(windir).join("Fonts")]
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn default_system_font_dirs() -> Vec<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut dirs = vec![
-            PathBuf::from("/usr/share/fonts"),
-            PathBuf::from("/usr/local/share/fonts"),
-        ];
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            dirs.push(PathBuf::from(xdg).join("fonts"));
-        } else if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
-            dirs.push(PathBuf::from(home).join(".fonts"));
-        }
-        dirs
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut dirs = vec![
-            PathBuf::from("/System/Library/Fonts"),
-            PathBuf::from("/Library/Fonts"),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join("Library/Fonts"));
-        }
-        dirs
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-        vec![PathBuf::from(windir).join("Fonts")]
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Vec::new()
-    }
+    let os = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "other"
+    };
+    system_font_dirs_for(os, &|name| std::env::var(name).ok())
 }
 
 fn alias_candidates(lower_name: &str) -> &'static [&'static str] {
@@ -700,4 +714,105 @@ fn extract_face_metadata(font: &read_fonts::FontRef<'_>) -> (Vec<String>, u16, b
         italic = (head.mac_style().bits() & 0x0002) != 0;
     }
     (names, weight, italic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_font_dirs_match_platform_layouts() {
+        let linux_xdg = system_font_dirs_for("linux", &|k| match k {
+            "XDG_DATA_HOME" => Some("/tmp/xdg-data".to_string()),
+            "HOME" => Some("/home/tester".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            linux_xdg,
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/tmp/xdg-data/fonts"),
+            ]
+        );
+
+        let linux_home = system_font_dirs_for("linux", &|k| match k {
+            "XDG_DATA_HOME" => Some(String::new()),
+            "HOME" => Some("/home/tester".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            linux_home,
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/home/tester/.local/share/fonts"),
+                PathBuf::from("/home/tester/.fonts"),
+            ]
+        );
+
+        let macos = system_font_dirs_for("macos", &|k| match k {
+            "HOME" => Some("/Users/tester".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            macos,
+            vec![
+                PathBuf::from("/System/Library/Fonts"),
+                PathBuf::from("/Library/Fonts"),
+                PathBuf::from("/Users/tester/Library/Fonts"),
+            ]
+        );
+
+        let windows = system_font_dirs_for("windows", &|k| match k {
+            "WINDIR" => Some(r"D:\WinNT".to_string()),
+            _ => None,
+        });
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            windows[0].to_string_lossy().replace('\\', "/"),
+            "D:/WinNT/Fonts"
+        );
+
+        let windows_default = system_font_dirs_for("windows", &|_| None);
+        assert_eq!(windows_default.len(), 1);
+        assert!(
+            windows_default[0]
+                .to_string_lossy()
+                .replace('\\', "/")
+                .ends_with("Windows/Fonts")
+        );
+
+        assert!(system_font_dirs_for("plan9", &|_| None).is_empty());
+    }
+
+    #[test]
+    fn scan_is_case_insensitive_for_extensions_and_names() {
+        let src_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/fonts/LiberationSans-Regular.ttf");
+        let bytes = fs::read(&src_font).expect("fixture Liberation Sans missing");
+        let unique = format!(
+            "subass-font-case-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp font dir");
+        let font_path = dir.join("LiBeRaTiOn.TTF");
+        fs::write(&font_path, &bytes).expect("write uppercase extension font");
+
+        let lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![dir.clone()],
+            ..Default::default()
+        });
+        let face = lib
+            .resolve("LIBERATION SANS", 400, false)
+            .expect("mixed-case extension font should be indexed");
+        assert_eq!(face.path.as_deref(), Some(font_path.as_path()));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

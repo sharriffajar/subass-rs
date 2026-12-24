@@ -2,6 +2,46 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+Post-`0.1.0` (#4) feature and corpus expansion. The workspace version remains `0.1.0`.
+
+### Fixed
+
+- Legacy `[V4 Styles]` parsing now matches libass/VSFilter behavior: `BackColour`
+  is used for both outline and shadow (`TertiaryColour` ignored), `AlphaLevel`
+  sets front alpha while `BackColour` alpha is forced to `0x80`, and legacy style
+  alignment quirks (`4 -> middle-right`, `8 -> bottom-right`) are applied.
+- Legacy `\a` override alignment now matches libass quirks (`\a4`/`\a8` act as
+  `\a5`; out-of-range values are ignored instead of forcing alignment 2).
+
+### Added
+
+- Complete `YCbCr Matrix` metadata parsing and `ASS_Track.YCbCrMatrix` ABI mapping
+  (`Default`, `Unknown`, `None`, TV/PC 601/709, SMPTE 240M, FCC), with parser and
+  C API round-trip tests.
+- Cross-platform system font directory builder with unit tests for Linux, macOS,
+  and Windows paths (`%WINDIR%\Fonts` fallback included), plus a scanner test for
+  mixed-case font extensions and names.
+- Parity fixtures `20_v4_styles_legacy.ass`, `21_v11_semi_border_alpha.ass`, and
+  `22_v11_legacy_a_alignment.ass`; fixture `17_v11_p2_ko_kt.ass` now also covers
+  `\p3` drawing mode and a second karaoke timestamp. Corpus is now 22 fixtures /
+  25 parity rows.
+- Q2 semi-transparent border evaluation: fixture `21` measures `SSIM_RGB 0.9914`
+  and `bbox_delta_px 0`, so the coverage compositing path is kept and a
+  boolean-union stroker is deferred.
+
+### Verification
+
+- Parity: 25/25 rows pass; dialogue `SSIM_RGB >= 0.9833`, `bbox_delta_px <= 2`;
+  typesetting `SSIM_RGB >= 0.9795`, `bbox_delta_px <= 1`.
+- Tests: `ass-core` 35 tests, `ass-capi` 3 tests, `abi_layout` 1 test; clippy
+  `-D warnings` clean; `cargo audit` and `cargo deny check` pass.
+- Cached benchmarks pass median and p95 targets at 1080p/4K; `--no-cache` remains
+  labelled `BASE`.
+- Long fuzz run: 2,118,284 executions in 181 s, zero crashes/OOM; `dlopen_probe`,
+  `mpv`, and `ffmpeg` smoke tests pass with `libass.so.9`.
+
 ## [0.1.0] - 2026-12-24
 
 Initial release of `subass-rs`: a pure-Rust ASS/SSA subtitle renderer exposing a drop-in

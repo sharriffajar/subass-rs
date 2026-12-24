@@ -104,20 +104,43 @@ pub enum TextSegment {
     Tags(Vec<OverrideTag>),
 }
 
-/// Map legacy SSA `\a` alignment to ASS numpad `\an1..9`.
-pub fn legacy_a_to_an(a: i32) -> i32 {
-    match a {
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        5 => 7,
-        6 => 8,
-        7 => 9,
-        9 => 4,
-        10 => 5,
-        11 => 6,
-        _ => 2,
+/// Convert libass/SSA bit-packed alignment (`h | v`, where `v` is 0 bottom, 4 top,
+/// 8 middle) into ASS numpad `1..9`.
+fn legacy_internal_to_numpad(a: i32) -> Option<i32> {
+    let h = a & 3;
+    if !(1..=3).contains(&h) {
+        return None;
     }
+    let row_off = match a & 12 {
+        0 => 0,  // bottom
+        4 => 6,  // top row -> numpad 7..9
+        8 => 3,  // middle row -> numpad 4..6
+        _ => return None,
+    };
+    Some(row_off + h)
+}
+
+/// Map legacy SSA `\a` override alignment to ASS numpad `\an1..9`.
+/// Matches libass: out-of-range values are ignored, and illegal `\a4`/`\a8`
+/// follow the VSFilter quirk of acting as `\a5` (top-left).
+pub fn legacy_a_to_an(a: i32) -> i32 {
+    if !(1..=11).contains(&a) {
+        return 2;
+    }
+    let v = if (a & 3) == 0 { 5 } else { a };
+    legacy_internal_to_numpad(v).unwrap_or(2)
+}
+
+/// Map legacy SSA `[V4 Styles]` `Alignment` to ASS numpad `1..9`.
+/// libass keeps SSA values bit-packed except for its VSFilter quirks
+/// (`8 -> 3`, `4 -> 11`).
+pub fn legacy_style_a_to_an(a: i32) -> i32 {
+    let v = match a {
+        8 => 3,
+        4 => 11,
+        _ => a,
+    };
+    legacy_internal_to_numpad(v).unwrap_or(2)
 }
 
 /// Parse an ASS event `Text` string into override blocks, escapes, and literal text.
@@ -432,6 +455,7 @@ fn parse_one_tag(s: &str, depth: u8) -> (Option<OverrideTag>, &str) {
         "a" => raw_arg
             .parse::<i32>()
             .ok()
+            .filter(|v| (1..=11).contains(v))
             .map(|v| OverrideTag::Alignment(legacy_a_to_an(v))),
         "fs" => parse_f64(raw_arg).map(|v| OverrideTag::FontSize(v.clamp(0.0, 4096.0))),
         "fscx" => parse_f64(raw_arg).map(|v| OverrideTag::ScaleX(v.clamp(0.0, 2000.0))),
@@ -649,5 +673,23 @@ mod tests {
         assert_eq!(legacy_a_to_an(5), 7);
         assert_eq!(legacy_a_to_an(6), 8);
         assert_eq!(legacy_a_to_an(10), 5);
+        assert_eq!(legacy_a_to_an(4), 7); // VSFilter quirk: \a4 acts as \a5
+        assert_eq!(legacy_a_to_an(8), 7); // VSFilter quirk: \a8 acts as \a5
+        assert_eq!(legacy_style_a_to_an(8), 3); // style quirk: 8 -> bottom-right
+        assert_eq!(legacy_style_a_to_an(4), 6); // style quirk: 4 -> middle-right
+        assert_eq!(legacy_style_a_to_an(5), 7);
+        assert_eq!(legacy_style_a_to_an(6), 8);
+        assert_eq!(legacy_style_a_to_an(10), 5);
+
+        let runs = parse_text_runs(r"{\a4}A{\a8}B{\a12}C");
+        assert_eq!(
+            runs[0],
+            TextSegment::Tags(vec![OverrideTag::Alignment(7)])
+        );
+        assert_eq!(
+            runs[2],
+            TextSegment::Tags(vec![OverrideTag::Alignment(7)])
+        );
+        assert_eq!(runs[4], TextSegment::Text("C".to_string())); // out-of-range \a ignored
     }
 }

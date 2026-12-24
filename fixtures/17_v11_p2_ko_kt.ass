@@ -1,5 +1,5 @@
 [Script Info]
-Title: v1.1 drawing \p2/\p4 + \ko outline reveal + \kt offset
+Title: v1.1 drawing \p2/\p3/\p4 + \ko outline reveal + \kt offset
 ScriptType: v4.00+
 PlayResX: 1280
 PlayResY: 720
@@ -15,4 +15,5 @@ Style: Default,Liberation Sans,56,&H00FFFFFF,&H0000FFFF,&H00FF4400,&H80000000,-1
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\an7\pos(160,120)\c&H0088FF&\3c&H00FFFFFF&\bord3\shad0\p2}m 0 0 l 400 0 400 180 0 180{\p0}
 Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\an7\pos(620,120)\c&H00FF88&\3c&H00000000&\bord2\shad0\p4}m 0 0 l 1600 0 1600 720 0 720{\p0}
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\an7\pos(980,120)\c&H00CCFF&\3c&H001122&\bord2\shad0\p3}m 0 0 l 800 0 800 480 0 480{\p0}
 Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\an2\pos(640,520)\ko80}Alpha {\ko80}Beta {\kt200\ko100}Gamma

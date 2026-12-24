@@ -1,0 +1,23 @@
+[Script Info]
+Title: v1.2 Legacy \a override alignment
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(170,150)\a5}TL a5
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(640,150)\a6}TC a6
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(1110,150)\a7}TR a7
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(170,360)\a9}ML a9
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(640,360)\a10}MC a10
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(1110,360)\a11}MR a11
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(170,610)\a4}Q4 a4
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(640,610)\a8}Q8 a8
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(1110,665)\a1}BL a1

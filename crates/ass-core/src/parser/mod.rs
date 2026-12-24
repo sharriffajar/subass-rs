@@ -21,25 +21,77 @@ pub const READ_ORDER_RING_CAP: usize = 65_536;
 pub const READ_ORDER_MAX: i64 = 1_000_000_000;
 
 /// Color matrix metadata parsed from `[Script Info]` `YCbCr Matrix`.
+///
+/// Mirrors libass `ASS_YCbCrMatrix` values; the renderer itself emits RGB
+/// `ASS_Image` colors, and callers inspect this metadata to blend correctly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum YCbCrMatrix {
+    /// Header missing (`YCBCR_DEFAULT = 0`).
     #[default]
+    Default,
+    /// Header present but unrecognized (`YCBCR_UNKNOWN = 1`).
+    Unknown,
+    /// Explicit `None` (`YCBCR_NONE = 2`).
     None,
     Tv601,
-    Tv709,
     Pc601,
+    Tv709,
     Pc709,
+    Smpte240mTv,
+    Smpte240mPc,
+    FccTv,
+    FccPc,
 }
 
 impl YCbCrMatrix {
     pub fn parse(val: &str) -> Self {
         let lower = val.trim().to_ascii_lowercase();
         match lower.as_str() {
+            "" => Self::Default,
+            "none" => Self::None,
             "tv.601" => Self::Tv601,
-            "tv.709" => Self::Tv709,
             "pc.601" => Self::Pc601,
+            "tv.709" => Self::Tv709,
             "pc.709" => Self::Pc709,
-            _ => Self::None,
+            "tv.240m" => Self::Smpte240mTv,
+            "pc.240m" => Self::Smpte240mPc,
+            "tv.fcc" => Self::FccTv,
+            "pc.fcc" => Self::FccPc,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Numeric value matching libass `ASS_YCbCrMatrix` ABI.
+    pub const fn as_abi(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::Unknown => 1,
+            Self::None => 2,
+            Self::Tv601 => 3,
+            Self::Pc601 => 4,
+            Self::Tv709 => 5,
+            Self::Pc709 => 6,
+            Self::Smpte240mTv => 7,
+            Self::Smpte240mPc => 8,
+            Self::FccTv => 9,
+            Self::FccPc => 10,
+        }
+    }
+
+    /// Parse a libass ABI `ASS_YCbCrMatrix` value.
+    pub const fn from_abi(val: i32) -> Self {
+        match val {
+            0 => Self::Default,
+            2 => Self::None,
+            3 => Self::Tv601,
+            4 => Self::Pc601,
+            5 => Self::Tv709,
+            6 => Self::Pc709,
+            7 => Self::Smpte240mTv,
+            8 => Self::Smpte240mPc,
+            9 => Self::FccTv,
+            10 => Self::FccPc,
+            _ => Self::Unknown,
         }
     }
 }
@@ -69,7 +121,7 @@ impl Default for ScriptInfo {
             scaled_border_and_shadow: true,
             collisions_reverse: false,
             kerning: false,
-            ycbcr_matrix: YCbCrMatrix::None,
+            ycbcr_matrix: YCbCrMatrix::Default,
         }
     }
 }
@@ -466,6 +518,7 @@ fn parse_style_line(rest: &str, format: &[String], legacy_v4: bool) -> StyleData
         &default_v4p_cols
     };
     let fields: Vec<&str> = rest.split(',').map(str::trim).collect();
+    let mut ssa_alpha: u32 = 0;
     for (i, val) in fields.iter().enumerate() {
         let col = format
             .get(i)
@@ -496,10 +549,13 @@ fn parse_style_line(rest: &str, format: &[String], legacy_v4: bool) -> StyleData
             "alignment" => {
                 let raw = val.parse().unwrap_or(2);
                 style.alignment = if legacy_v4 {
-                    tags::legacy_a_to_an(raw)
+                    tags::legacy_style_a_to_an(raw)
                 } else {
                     raw
                 };
+            }
+            "alphalevel" => {
+                ssa_alpha = val.parse::<i32>().unwrap_or(0).clamp(0, 255) as u32;
             }
             "marginl" => style.margin_l = val.parse().unwrap_or(0),
             "marginr" => style.margin_r = val.parse().unwrap_or(0),
@@ -507,6 +563,17 @@ fn parse_style_line(rest: &str, format: &[String], legacy_v4: bool) -> StyleData
             "encoding" => style.encoding = val.parse().unwrap_or(1),
             _ => {}
         }
+    }
+    if legacy_v4 {
+        // libass SSA/V4 compatibility: BackColour is used for both outline and
+        // shadow (TertiaryColour is intentionally ignored), AlphaLevel applies
+        // to the front outline colours, and BackColour's alpha is always 0x80.
+        style.outline_colour = style.back_colour;
+        let front_alpha = ssa_alpha << 24;
+        style.primary_colour = (style.primary_colour & 0x00FF_FFFF) | front_alpha;
+        style.secondary_colour = (style.secondary_colour & 0x00FF_FFFF) | front_alpha;
+        style.outline_colour = (style.outline_colour & 0x00FF_FFFF) | front_alpha;
+        style.back_colour = (style.back_colour & 0x00FF_FFFF) | (0x80 << 24);
     }
     style
 }
@@ -720,7 +787,18 @@ mod tests {
         assert_eq!(YCbCrMatrix::parse("tv.709"), YCbCrMatrix::Tv709);
         assert_eq!(YCbCrMatrix::parse("PC.601"), YCbCrMatrix::Pc601);
         assert_eq!(YCbCrMatrix::parse("pc.709"), YCbCrMatrix::Pc709);
+        assert_eq!(YCbCrMatrix::parse("TV.240M"), YCbCrMatrix::Smpte240mTv);
+        assert_eq!(YCbCrMatrix::parse("PC.240M"), YCbCrMatrix::Smpte240mPc);
+        assert_eq!(YCbCrMatrix::parse("TV.FCC"), YCbCrMatrix::FccTv);
+        assert_eq!(YCbCrMatrix::parse("PC.FCC"), YCbCrMatrix::FccPc);
         assert_eq!(YCbCrMatrix::parse("None"), YCbCrMatrix::None);
+        assert_eq!(YCbCrMatrix::parse(""), YCbCrMatrix::Default);
+        assert_eq!(YCbCrMatrix::parse("bogus"), YCbCrMatrix::Unknown);
+        for abi in 0..=10 {
+            let m = YCbCrMatrix::from_abi(abi);
+            assert_eq!(m.as_abi(), abi);
+        }
+        assert_eq!(YCbCrMatrix::from_abi(99), YCbCrMatrix::Unknown);
 
         let src = "[Script Info]\r\nPlayResX: 1280\r\nPlayResY: 720\r\nYCbCr Matrix: TV.709\r\nCollisions: Reverse\r\n[V4 Styles]\r\nStyle: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H0000FF00,&H80000000,0,0,1,2,1,6,10,10,20,0,1\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,{\\p2}m 0 0 l 200 0 200 100 0 100{\\p0}{\\kt50\\ko100}Hi\r\n";
 
@@ -738,7 +816,11 @@ mod tests {
             assert_eq!(track.info.ycbcr_matrix, YCbCrMatrix::Tv709);
             assert!(track.info.collisions_reverse);
             assert_eq!(track.styles.len(), 1);
-            assert_eq!(track.styles[0].outline_colour, 0x0000_FF00);
+            // SSA BackColour is used for both outline and shadow; AlphaLevel=0
+            // clears front alpha, BackColour alpha is forced to 0x80.
+            assert_eq!(track.styles[0].outline_colour, 0x0000_0000);
+            assert_eq!(track.styles[0].back_colour, 0x8000_0000);
+            assert_eq!(track.styles[0].primary_colour, 0x00FF_FFFF);
             assert_eq!(track.styles[0].alignment, 8); // legacy 6 -> numpad 8
             assert_eq!(track.events.len(), 1);
         }
@@ -750,5 +832,21 @@ mod tests {
             assert!(ts.iter().any(|t| matches!(t, OverrideTag::KaraokeStart(25))));
             assert!(ts.iter().any(|t| matches!(t, OverrideTag::Karaoke { kind: KaraokeKind::Outline, duration_cs: 80 })));
         }
+    }
+
+    #[test]
+    fn legacy_v4_style_quirks_alpha_and_alignment() {
+        let src = "[Script Info]\r\nPlayResX: 1280\r\nPlayResY: 720\r\n[V4 Styles]\r\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\r\nStyle: Default,Liberation Sans,40,16777215,255,0,8421504,-1,0,1,3,2,2,40,40,40,96,1\r\nStyle: Quirk4,Liberation Sans,40,16777215,255,0,8421504,0,0,1,2,1,4,40,40,40,0,1\r\nStyle: Quirk8,Liberation Sans,40,16777215,255,0,8421504,0,0,1,2,1,8,40,40,40,0,1\r\n[Events]\r\nDialogue: Marked=0,0:00:00.00,0:00:02.00,Default,,0000,0000,0000,,Hello\r\n";
+        let track = parse_script(src.as_bytes());
+        assert_eq!(track.styles.len(), 3);
+        let s = &track.styles[0];
+        assert_eq!(s.primary_colour, 0x60FF_FFFF);
+        assert_eq!(s.secondary_colour, 0x6000_00FF);
+        assert_eq!(s.outline_colour, 0x6080_8080); // back RGB, front alpha
+        assert_eq!(s.back_colour, 0x8080_8080); // back alpha forced 0x80
+        assert_eq!(s.bold, -1);
+        assert_eq!(s.alignment, 2);
+        assert_eq!(track.styles[1].alignment, 6); // legacy style 4 -> middle-right
+        assert_eq!(track.styles[2].alignment, 3); // legacy style 8 -> bottom-right
     }
 }

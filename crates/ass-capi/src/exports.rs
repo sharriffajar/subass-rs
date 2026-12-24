@@ -70,13 +70,7 @@ unsafe fn free_event_fields(e: &mut ASS_Event) {
 }
 
 unsafe fn track_to_parsed(track: &ASS_Track) -> ParsedTrack {
-    let ycbcr_matrix = match track.YCbCrMatrix {
-        3 => ass_core::parser::YCbCrMatrix::Tv601,
-        4 => ass_core::parser::YCbCrMatrix::Pc601,
-        5 => ass_core::parser::YCbCrMatrix::Tv709,
-        6 => ass_core::parser::YCbCrMatrix::Pc709,
-        _ => ass_core::parser::YCbCrMatrix::None,
-    };
+    let ycbcr_matrix = ass_core::parser::YCbCrMatrix::from_abi(track.YCbCrMatrix);
     let info = ScriptInfo {
         play_res_x: track.PlayResX,
         play_res_y: track.PlayResY,
@@ -166,13 +160,7 @@ unsafe fn populate_track_from_parsed(track: &mut ASS_Track, parsed: ParsedTrack)
     track.WrapStyle = parsed.info.wrap_style;
     track.ScaledBorderAndShadow = i32::from(parsed.info.scaled_border_and_shadow);
     track.Kerning = i32::from(parsed.info.kerning);
-    track.YCbCrMatrix = match parsed.info.ycbcr_matrix {
-        ass_core::parser::YCbCrMatrix::None => 2,
-        ass_core::parser::YCbCrMatrix::Tv601 => 3,
-        ass_core::parser::YCbCrMatrix::Pc601 => 4,
-        ass_core::parser::YCbCrMatrix::Tv709 => 5,
-        ass_core::parser::YCbCrMatrix::Pc709 => 6,
-    };
+    track.YCbCrMatrix = parsed.info.ycbcr_matrix.as_abi();
     track.track_type = TRACK_TYPE_ASS;
     for st in parsed.styles {
         let sid = unsafe { ass_alloc_style(track) };
@@ -1001,6 +989,44 @@ mod tests {
 
             ass_free_track(track);
             ass_renderer_done(renderer);
+            ass_library_done(lib);
+        }
+    }
+
+    #[test]
+    fn ycbcr_matrix_header_roundtrips_abi_values() {
+        let headers = [
+            ("", 0),
+            ("YCbCr Matrix: Bogus\n", 1),
+            ("YCbCr Matrix: None\n", 2),
+            ("YCbCr Matrix: TV.601\n", 3),
+            ("YCbCr Matrix: PC.601\n", 4),
+            ("YCbCr Matrix: TV.709\n", 5),
+            ("YCbCr Matrix: PC.709\n", 6),
+            ("YCbCr Matrix: TV.240M\n", 7),
+            ("YCbCr Matrix: PC.240M\n", 8),
+            ("YCbCr Matrix: TV.FCC\n", 9),
+            ("YCbCr Matrix: PC.FCC\n", 10),
+        ];
+        unsafe {
+            let lib = ass_library_init();
+            assert!(!lib.is_null());
+            for (header, expected) in headers {
+                let data = format!(
+                    "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n{header}[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n"
+                );
+                let mut bytes = data.into_bytes();
+                bytes.push(0);
+                let track = ass_new_track(lib);
+                assert!(!track.is_null());
+                ass_process_codec_private(
+                    track,
+                    bytes.as_mut_ptr() as *mut c_char,
+                    (bytes.len() - 1) as c_int,
+                );
+                assert_eq!((*track).YCbCrMatrix, expected, "header={header:?}");
+                ass_free_track(track);
+            }
             ass_library_done(lib);
         }
     }

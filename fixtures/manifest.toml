@@ -132,7 +132,7 @@ file = "17_v11_p2_ko_kt.ass"
 category = "typesetting"
 width = 1280
 height = 720
-timestamps_ms = [1000]
+timestamps_ms = [1000, 2500]
 
 [[fixture]]
 name = "18_v11_collisions_reverse"
@@ -149,3 +149,27 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [200, 700, 1500]
+
+[[fixture]]
+name = "20_v4_styles_legacy"
+file = "20_v4_styles_legacy.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "21_v11_semi_border_alpha"
+file = "21_v11_semi_border_alpha.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "22_v11_legacy_a_alignment"
+file = "22_v11_legacy_a_alignment.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]

@@ -1,7 +1,7 @@
 # Pure-Rust ASS Subtitle Renderer (v1.0 Architecture & Roadmap)
 
 *   **Author:** Project Author
-*   **Status:** Finalized (Post-Goldfish Review v3)
+*   **Status:** Finalized (Post-Goldfish Review v3); post-`v0.1.0` #4 feature/corpus expansion applied (workspace version tetap `0.1.0`)
 *   **Date:** 2026-12-24
 
 --------------------------------------------------------------------------------
@@ -11,6 +11,8 @@
 Dokumen ini menetapkan arsitektur, kontrak API, batas ruang lingkup (*scope*), dan rencana implementasi untuk membangun engine render subtitle ASS (*Advanced SubStation Alpha*) **pure Rust** sebagai target pengganti *drop-in* `libass.so.9` yang dimuat melalui `LD_PRELOAD` pada `mpv` dan FFmpeg. Dalam dokumen ini, *pure Rust* berarti artefak rilis tidak melakukan *link* (`DT_NEEDED` maupun statis) atau `dlopen` terhadap library teks/grafis C (`FreeType`, `HarfBuzz`, `FriBidi`, `Fontconfig`); hanya runtime OS standar (`libc`, `libm`, `libgcc_s`, `libpthread`, `libdl` bila diperlukan Rust `std`) dan `unsafe` terbatas di lapisan C ABI (`ass-capi`) yang diizinkan.
 
 Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini menggunakan **3 crate** (`ass-core`, `ass-capi`, `ass-diff-test`), urutan kerja *vertical slice* (satu dialog tampil end-to-end lebih dulu sebelum efek lanjut), crate ekosistem pure Rust yang sudah ada, dan pengukuran performa sebelum membangun cache kompleks (optimasi GPU `wgpu`/`vello`, custom scanline rasterizer, SIMD manual AVX2/NEON, dan *boolean path union* stroker ditunda ke v1.1+).
+
+> **Post-`v0.1.0` (#4) update:** versi workspace tetap `0.1.0`. Legacy `[V4 Styles]`, drawing `\p2..\p4`, karaoke `\ko`/`\kt`, `Collisions: Reverse` (kompatibel dengan perilaku libass 0.17.x), pemetaan lengkap metadata `YCbCr Matrix`, validasi path font macOS/Windows + scanner case-insensitive, dan perluasan corpus menjadi **22 fixture / 25 baris parity** sudah diimplementasikan dan diverifikasi.
 
 ## The Problem
 
@@ -22,7 +24,7 @@ Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini mengguna
 
 *   **G1 — Nol Dependensi Library Teks/Grafis C:** Artefak rilis `libass.so.9` (di-stage dari `libass_capi.so`) tidak menautkan maupun memanggil `dlopen` terhadap `libfreetype`, `libharfbuzz`, `libfribidi`, atau `libfontconfig`. Diverifikasi melalui `readelf -d`, `nm` (dinamis + statis termasuk prefiks `FT_`, `hb_`, `Fc`, `fribidi_`), dan probe C `dlopen` mandiri yang memeriksa `/proc/self/maps`.
 *   **G2 — Kompatibilitas ABI Subset `libass.so.9` untuk `mpv` & FFmpeg:** `ass-capi` mengekspos simbol dan layout `#[repr(C)]` ber-field publik (non-opaque) `ASS_Track`, `ASS_Style`, `ASS_Event`, dan `ASS_Image` sesuai header hulu `libass/ass_types.h`, termasuk stream Matroska (`ass_process_codec_private`, `ass_process_chunk`), diverifikasi terhadap daftar impor simbol aktual (`nm -D -u`) binary `mpv`/`ffmpeg` target pada Linux `x86_64`.
-*   **G3 — Paritas Visual Terukur pada Suite 18 Fixture Deterministik:** Terhadap `libass` C versi yang dipatok di CI (eksklusif lewat `ass-diff-test` dengan font berlisensi terbuka di `fixtures/fonts/` dan fallback OS dimatikan):
+*   **G3 — Paritas Visual Terukur pada Suite 22 Fixture Deterministik (25 baris parity):** Terhadap `libass` C versi yang dipatok di CI (eksklusif lewat `ass-diff-test` dengan font berlisensi terbuka di `fixtures/fonts/` dan fallback OS dimatikan):
     *   Fixture kategori `dialogue` (Latin, CJK, BiDi Arab berbasis OpenType, `\pos`, `\an`, `\bord`, `\shad`, `WrapStyle 0..3`): `bbox_delta_px <= 2` dan `SSIM_RGB >= 0.96`.
     *   Fixture kategori `typesetting` (`\p1`, 3D `\frx`/`\fry`/`\frz`/`\org`, `\t`, `\move`, `\fad`/`\fade`, `\blur`/`\be`, `\clip`/`\iclip`, `\k`/`\kf`, `Collisions: Normal`): `SSIM_RGB >= 0.95`.
 *   **G4 — Memory Safety & Ketahanan Input:** Crate `ass-core` memasang `#![forbid(unsafe_code)]`; seluruh blok `unsafe` terbatas pada `ass-capi`. Untuk input tidak valid atau melampaui batas eksplisit pada bagian Non-Functional Requirements (`ReadOrder` negatif/`>= 1_000_000_000`, UUencode rusak, `\blur > 32.0`, `\p1 > 16_384` perintah, `\fs > 4096.0`), engine tidak mengalami panic melewati batas ABI, UB, maupun alokasi tanpa batas.
@@ -36,10 +38,7 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 *   Backend GPU (`wgpu`, `vello`, `vello_cpu`) atau ekspor `wgpu::Texture`.
 *   Custom CPU scanline rasterizer dan intrinsik SIMD manual (AVX2 / NEON).
 *   4-tier LRU cache dan *composite frame cache* multi-frame (hanya menyimpan hasil 1 frame sebelumnya untuk `detect_change == 0`).
-*   *Legacy* `[V4 Styles]` (SSA lama) — diabaikan dengan peringatan log bila muncul di input.
-*   Vector drawing `\p2`, `\p3`, `\p4` — diabaikan dengan peringatan log.
-*   Karaoke `\ko`, `\kt`, dan `Collisions: Reverse` — `\ko`/`\kt` diperlakukan sebagai `\k` biasa / diabaikan; `Collisions: Reverse` fallback ke `Normal` dengan peringatan log.
-*   Konversi warna `YCbCr Matrix` (`TV.601`, `TV.709`, `PC.601`, `PC.709`) — nilai RGB ASS diteruskan tanpa transformasi ke `ASS_Image.color`.
+*   Transformasi warna berbasis `YCbCr Matrix` di dalam renderer — `libass` sendiri mengeluarkan `ASS_Image.color` RGB dan mengekspos matriks sebagai metadata; `subass-rs` memparse seluruh nilai `YCbCr Matrix` (Default/Unknown/None/TV-PC 601/709/240M/FCC) ke `ASS_Track.YCbCrMatrix` tanpa mengubah warna RGB.
 *   *Boolean path union* analitik untuk kontur stroke.
 *   Paritas piksel identik *faux bold* / *faux italic* terhadap FreeType.
 *   Corpus 100+ sampel, HTML heatmap interaktif, dan kampanye fuzzing 10 juta iterasi sebagai syarat rilis.
@@ -47,7 +46,7 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 *   Encoding non-UTF-8 (UTF-16LE/BE, Shift-JIS, Windows-1252) — input dikonversi *lossy* ke UTF-8 (`U+FFFD`); argumen `codepage` selain UTF-8 dicatat sebagai peringatan.
 *   Dukungan *Graphite*, *WebAssembly shaper*, font warna `COLR`/bitmap emoji.
 *   *Arabic fallback lookup synthesis* untuk font Arab tanpa tabel OpenType `GSUB` (keterbatasan hulu [harfbuzz/harfrust](https://github.com/harfbuzz/harfrust)).
-*   Pengujian dan alias direktori font non-Linux (macOS/Windows) pada v1.0.
+*   Validasi end-to-end pada mesin fisik macOS/Windows (logika daftar direktori font dan scanner ekstensi/nama case-insensitive diuji unit lintas platform di CI Linux).
 
 ## Critical User Journeys (CUJs)
 
@@ -127,8 +126,8 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
 ### 4. Kontrak Tingkat Tinggi per Subsistem
 
 *   **Single Source of Truth (`ASS_Track` vs `TrackPriv`):** Struktur C `ASS_Track` (non-opaque, `#[repr(C)]`) adalah satu-satunya sumber kebenaran untuk `styles`, `events`, dan field header (`PlayResX/Y`, `LayoutResX/Y`, `WrapStyle`, dll.). Pointer `ASS_Track.parser_priv` menyimpan `Box<TrackPriv>` yang hanya memuat metadata internal Rust (`ReadOrder` FIFO ring dedup, flag `check_readorder`, byte font `[Fonts]`, indeks interval aktif terurut menurut `Start`). Seluruh string dan array yang terlihat C dialokasikan dengan `libc::malloc`/`calloc`/`realloc`/`free` agar aman saat pemanggil C mengubah atau mengganti pointer.
-*   **Parser & Override Tags:** Toleran terhadap file rusak (`{` tak tertutup, nilai invalid diabaikan). Aturan konflik: *event-level first-wins* (`\pos`, `\move`, `\org`, `\fad`/`\fade`, `\an`, `\a` — bertahan melewati `\r`), *sequential last-wins* (tag gaya/transformasi — direset oleh `\r[Style]`), dan `\clip`/`\iclip` (*last-wins* di luar `\t`, tidak direset `\r`, urutan sekuensial saat berada di dalam `\t`). `\N` selalu hard newline; `\n` adalah hard newline hanya saat `WrapStyle == 2`, selain itu spasi `' '`; `\h` (`U+00A0`) tidak dipangkas sebagai trailing space.
-*   **Fonts (Tanpa `libfontconfig`):** Memindai direktori font Linux standar + `$XDG_DATA_HOME/fonts` + `ass_set_fonts_dir` (dapat dimatikan untuk `ass-diff-test` dan `ASS_FONTPROVIDER_NONE`), hanya membaca tabel `name` dan `OS/2` saat pemindaian awal, memparse `cmap` secara *lazy* pada *glyph miss*, serta memakai tabel alias statis Windows/generic → font terbuka Linux. Penyimpanan dibagi menjadi 3 ruang terhitung jelas: cache font OS yang dapat dimuat ulang (plain `HashMap` di Fase 1; LRU `64 MiB` bila diperlukan di Fase 3), memory fonts library (`ass_add_font`), dan embedded fonts per track (`[Fonts]`).
+*   **Parser & Override Tags:** Toleran terhadap file rusak (`{` tak tertutup, nilai invalid diabaikan). Aturan konflik: *event-level first-wins* (`\pos`, `\move`, `\org`, `\fad`/`\fade`, `\an`, `\a` — bertahan melewati `\r`), *sequential last-wins* (tag gaya/transformasi — direset oleh `\r[Style]`), dan `\clip`/`\iclip` (*last-wins* di luar `\t`, tidak direset `\r`, urutan sekuensial saat berada di dalam `\t`). `\N` selalu hard newline; `\n` adalah hard newline hanya saat `WrapStyle == 2`, selain itu spasi `' '`; `\h` (`U+00A0`) tidak dipangkas sebagai trailing space. `[V4 Styles]` legacy dipetakan dengan quirk libass/VSFilter: `TertiaryColour` diabaikan, `BackColour` dipakai untuk outline+shadow, `AlphaLevel` mengatur alpha front dan alpha back dikunci `0x80`, serta mapping alignment/`\a` mengikuti quirk `4`/`8`. `YCbCr Matrix` diparse ke enum ABI lengkap (`Default`, `Unknown`, `None`, `TV/PC 601/709/240M/FCC`) dan diekspos lewat `ASS_Track.YCbCrMatrix`.
+*   **Fonts (Tanpa `libfontconfig`):** Memindai direktori font standar platform — Linux (`/usr/share/fonts`, `/usr/local/share/fonts`, `$XDG_DATA_HOME/fonts` atau `$HOME/.local/share/fonts` + `$HOME/.fonts`), macOS (`/System/Library/Fonts`, `/Library/Fonts`, `$HOME/Library/Fonts`), Windows (`%WINDIR%\Fonts`, fallback `C:\Windows\Fonts`) — + `ass_set_fonts_dir` (dapat dimatikan untuk `ass-diff-test` dan `ASS_FONTPROVIDER_NONE`), hanya membaca tabel `name` dan `OS/2` saat pemindaian awal, memparse `cmap` secara *lazy* pada *glyph miss*, serta memakai tabel alias statis Windows/generic → font terbuka Linux. Penyimpanan dibagi menjadi 3 ruang terhitung jelas: cache font OS yang dapat dimuat ulang (plain `HashMap` di Fase 1; LRU `64 MiB` bila diperlukan di Fase 3), memory fonts library (`ass_add_font`), dan embedded fonts per track (`[Fonts]`).
 *   **Layout (Urutan Benar UAX #9 & Shaping):**
     1. Pecah hard newline (`\N`, serta `\n` jika `WrapStyle == 2`).
     2. Jalankan analisis level embedding **UAX #9** (`unicode-bidi`) pada paragraf logis untuk menentukan arah `LTR`/`RTL` tiap karakter.
@@ -136,10 +135,11 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
     4. Jalankan `harfrust::shape` per run dan skalakan hasil ke fixed-point 26.6.
     5. Lakukan **line wrapping logis** (`WrapStyle 0..3` / `\q`) memakai lebar *advance* hasil shaping dan aturan `LineBreak` CJK. Buang trailing ASCII `0x20` hanya dari perhitungan lebar alignment.
     6. Jalankan **reordering visual UAX #9** per baris visual hasil wrap.
-    *   *Collision `Collisions: Normal`:* mengelompokkan event non-`\pos`/`\move` per `(Layer, vertical_group)` dan mengunci posisi vertikal saat `start_ms` agar teks tidak meloncat di tengah tampilan.
+    *   Karaoke mendukung `\k`/`\kf`/`\K` serta `\ko` (outline reveal) / `\kt` (offset mulai); drawing mendukung `\p1..\p4` dengan skala `1/2^(p-1)`; `\a` legacy dinormalisasi ke `\an1..9` dengan quirk VSFilter (`\a4`/`\a8` → `\a5`).
+    *   *Collision `Collisions: Normal`:* mengelompokkan event non-`\pos`/`\move` per `(Layer, vertical_group)` dan mengunci posisi vertikal saat `start_ms` agar teks tidak meloncat di tengah tampilan. `Collisions: Reverse` diparse, tetapi libass 0.17.x memperlakukannya identik dengan `Normal` sehingga perilaku render disamakan.
 *   **Raster Pipeline (Termasuk Shadow & Blur Dinamis):**
     *   Skala `\fs` dipetakan ke `OS/2 (usWinAscent + usWinDescent)` (bukan `UnitsPerEm`); skala `X` memakai `scale_x = scale_y / par` agar video anamorfik proporsional.
-    *   Urutan per event: ekstraksi outline (`skrifa` Y-up → flip Y-down → faux bold/italic) → penggabungan `\p1` → transformasi 3D + homogeneous near-plane clipping → perluasan bounding box `blur_pad = ceil(3 * sigma)` dan interseksi ke area layar (+ margin blur) **sebelum alokasi** → rasterisasi via `tiny-skia::Mask` → komposit coverage tak berwarna per grup warna layer memakai `max(dst, src)` (menghilangkan penumpukan alpha antar-glyph) + pengurangan fill dari outline (`out_a = out_a.saturating_sub(fill_a)`) → pembentukan layer **Shadow** (dari mask outline jika `\bord > 0` atau `BorderStyle == 3`, else fill, digeser `(xshad, yshad)`) → blur `\be` (binomial 3×3) lalu `\blur` (Gaussian 1D untuk `sigma <= 2.0`, 3-pass sliding-window box blur `O(1)` untuk `sigma > 2.0`) → karaoke split (`\2c`/`\2a` vs `\1c`/`\1a` pada `clip_x`) → `\clip`/`\iclip` → potong ke `[0, frame_w) × [0, frame_h)` → kalikan opasitas `\fad`/`\fade` → emit `RenderedImage` berurutan: **Shadow (`2`) → Outline (`1`) → Character (`0`)**.
+    *   Urutan per event: ekstraksi outline (`skrifa` Y-up → flip Y-down → faux bold/italic) → penggabungan drawing `\p1..\p4` → transformasi 3D + homogeneous near-plane clipping → perluasan bounding box `blur_pad = ceil(3 * sigma)` dan interseksi ke area layar (+ margin blur) **sebelum alokasi** → rasterisasi via `tiny-skia::Mask` → komposit coverage tak berwarna per grup warna layer memakai `max(dst, src)` (menghilangkan penumpukan alpha antar-glyph) + pengurangan fill dari outline (`out_a = out_a.saturating_sub(fill_a)`) → pembentukan layer **Shadow** (dari mask outline jika `\bord > 0` atau `BorderStyle == 3`, else fill, digeser `(xshad, yshad)`) → blur `\be` (binomial 3×3) lalu `\blur` (Gaussian 1D untuk `sigma <= 2.0`, 3-pass sliding-window box blur `O(1)` untuk `sigma > 2.0`) → karaoke split (`\2c`/`\2a` vs `\1c`/`\1a` pada `clip_x`) → `\clip`/`\iclip` → potong ke `[0, frame_w) × [0, frame_h)` → kalikan opasitas `\fad`/`\fade` → emit `RenderedImage` berurutan: **Shadow (`2`) → Outline (`1`) → Character (`0`)**.
 *   **Pre-Layout Change Detection & Caching (Fase 3, Measure-First):**
     *   Di Fase 1–2, font OS memakai `HashMap` biasa tanpa LRU kompleks. Pada Fase 3, baseline *uncached* diukur terlebih dahulu lewat `--no-cache`, baru kemudian cache diaktifkan sesuai kebutuhan G6 (`OutlineCache`, `GlyphBitmapCache` khusus glyph 2D tanpa `be`/`blur`, `LayoutCache` hasil shape/wrap/reorder per state geometri, serta pre-layout change check berbasis interval terurut yang mengembalikan `0` bila identik atau `2` bila berubah).
 *   **C ABI Safety & Concurrency (`ass-capi`):**
@@ -200,7 +200,7 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
 | Mutasi langsung struct `ASS_Track` oleh pemanggil C | Cache basi atau allocator mismatch (UB) | `ASS_Track` menjadi single source of truth; alokasi via `libc::malloc`/`free`; change digest dihitung dari field aktif `ASS_Track`. |
 | Gap alias font Linux tanpa `fontconfig` | Nama Windows (`Arial`, `MS Gothic`) jatuh ke font tak cocok | Tabel alias statis ke font terbuka Linux + dukungan attachment MKV/`[Fonts]`. |
 | Keterbatasan `harfrust` (*Arabic fallback synthesis*) | Shaping keliru pada font Arab tanpa tabel `GSUB` | Tercatat di Non-Goals; fixture Arab memakai `Noto Sans Arabic` OpenType penuh. |
-| Residual deviasi border semi-transparan (`\3a` parsial) | Artefak kecil dibanding stroker `libass` | Coverage merge `max(dst, src)` + `saturating_sub`; evaluasi pasca-v1.0 (Q2). |
+| Residual deviasi border semi-transparan (`\3a` parsial) | Artefak kecil dibanding stroker `libass` | Coverage merge `max(dst, src)` + `saturating_sub`; dievaluasi pada fixture `21_v11_semi_border_alpha` (SSIM `0.9914`, bbox delta `0`), boolean stroker ditunda. |
 | Supply-chain crate transitif (mis. `arrayref 0.3.10` / `proc-macro1`) | Eksekusi kode saat build | `Cargo.lock` committed, `[patch.crates-io]`/`deny.toml` deny list, dan `cargo audit` di CI. |
 | Drift versi `libass` C pada CI | Regresi palsu SSIM | Patok image/versi `libass-dev` di CI (dikonfirmasi pada Fase 0) dan matikan fallback OS pada parity test. |
 
@@ -229,8 +229,8 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
 ## Open Questions (Non-Blocking / Post-v1.0)
 
 *   **Q1 — Nama Publik crates.io:** `ass-rs` sudah terpakai (*Aptoma Smooth Storage*); nama final ditentukan sebelum publikasi.
-*   **Q2 — Evaluasi Residual Border Semi-Transparan:** Ukur selisih `SSIM_RGB`/alpha pada `\3a` parsial setelah strategi coverage `max(dst, src)` + `saturating_sub` aktif untuk menentukan apakah boolean-union stroker diperlukan di v1.1.
-*   **Q3 — Validasi Direktori Font macOS/Windows:** Path OS non-Linux dan perilaku *case-insensitive* filesystem.
+*   **Q2 — Evaluasi Residual Border Semi-Transparan:** Tervalidasi pada fixture `21_v11_semi_border_alpha` (`SSIM_RGB 0.9914`, `bbox_delta_px 0`): residual kecil dan terlokalisasi, sehingga boolean-union stroker belum diperlukan.
+*   **Q3 — Validasi Direktori Font macOS/Windows:** Logika path `/System/Library/Fonts`, `/Library/Fonts`, `$HOME/Library/Fonts`, `%WINDIR%\Fonts`, fallback `C:\Windows\Fonts`, serta scanner ekstensi/nama case-insensitive sudah ditutup unit test lintas platform; validasi runtime pada mesin fisik tetap opsional.
 *   **Q4 — *Arabic Fallback* di `harfrust`:** Menunggu dukungan hulu atau mewajibkan font OpenType `GSUB`.
 
 ## Additional Resources
@@ -241,11 +241,11 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
 
 ## Future Improvements
 
-*   Boolean-union stroker bila Q2 menunjukkan deviasi bermakna di atas coverage-buffer compositing.
+*   Boolean-union stroker hanya bila perluasan corpus berikutnya menemukan deviasi bermakna di atas coverage-buffer compositing (Q2 saat ini tervalidasi baik).
 *   SIMD manual atau paralelisasi `rayon` opsional bila profiling 4K 60fps memerlukannya.
 *   Ekspor tekstur GPU `wgpu` opsional untuk player native Rust.
-*   Dukungan `[V4 Styles]`, `\p2..\p4`, `\ko`, `\kt`, `Collisions: Reverse`, konversi penuh `YCbCr Matrix`, dan cache indeks font persisten di disk (`$XDG_CACHE_HOME`).
-*   Perluasan corpus ke 100+ skrip typesetting anime dan fuzzing jangka panjang.
+*   Perluasan corpus ke 100+ skrip typesetting anime (saat ini 22 fixture / 25 baris parity), fuzzing jangka panjang, dan optimasi/profiling lanjutan.
+*   Transformasi/ekspor warna `YCbCr Matrix` di sisi konsumen bila diperlukan (metadata ABI sudah lengkap, mengikuti model RGB `libass`).
 
 --------------------------------------------------------------------------------
 
@@ -377,7 +377,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
         *   *Track & Streaming:* `ass_new_track` (`null_mut()`), `ass_free_track` (`()`), `ass_alloc_style` (`-1`), `ass_alloc_event` (`-1`), `ass_free_style` (`()`), `ass_free_event` (`()`), `ass_process_codec_private` (`()`), `ass_process_data` (`()`), `ass_process_chunk` (memotong via `std::slice::from_raw_parts` memakai `size`, bukan `CStr`), `ass_flush_events` (`()`), `ass_set_check_readorder` (`()`), `ass_read_memory` (`null_mut()`), `ass_read_file` (`null_mut()`, menolak file `> 256 MiB`).
         *   *Tambahan hasil audit `docs/abi_symbols_lock.txt` Fase 0:* simbol seperti `ass_set_selective_style_override`, `ass_set_selective_style_override_enabled`, `ass_track_set_feature`, `ass_process_force_style`, `ass_step_sub`, dan `ass_read_styles` hanya ditambahkan sebagai implementasi/no-op aman bila muncul di `nm -D -u` binary target.
 
-#### 9. `crates/ass-diff-test/{Cargo.toml, build.rs, src/main.rs, src/ref_libass.rs, src/metrics.rs, src/bench.rs}`, `crates/ass-diff-test/tests/{abi_layout.rs, dlopen_probe.c}`, `fixtures/manifest.toml`, 19 fixture `.ass`, dan font terbuka (Create)
+#### 9. `crates/ass-diff-test/{Cargo.toml, build.rs, src/main.rs, src/ref_libass.rs, src/metrics.rs, src/bench.rs}`, `crates/ass-diff-test/tests/{abi_layout.rs, dlopen_probe.c}`, `fixtures/manifest.toml`, 22 fixture `.ass`, dan font terbuka (Create)
 
 *   **Type / Scope**: Crate dev-only (satu-satunya tempat `libass-dev`, `bindgen`, dan `dlopen_probe.c` hidup).
 *   **Proposed Changes**:
@@ -388,8 +388,8 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
     *   `tests/abi_layout.rs`: membandingkan `size_of` & `offset_of!` tipe `ass_capi::types` terhadap output `bindgen-cli` atas `/usr/include/ass/ass_types.h`.
     *   `tests/dlopen_probe.c`: dikompilasi `gcc -ldl`, memanggil `dlopen("./target/release/libass.so.9", RTLD_NOW)`, `ass_library_init` → `ass_renderer_init` → `ass_render_frame`, lalu memeriksa `/proc/self/maps` bersih dari `freetype|harfbuzz|fribidi|fontconfig`.
     *   `fixtures/manifest.toml` (`[[fixture]] { name, file, category, width, height, timestamps_ms }`):
-        *   *`dialogue` (9):* `01_dialogue_latin.ass`, `02_pos_an1_9.ass`, `03_bord_shad_box3.ass`, `04_wrap_styles_0_3.ass`, `05_trailing_space_vs_h.ass`, `06_cjk_latin_fallback.ass`, `07_bidi_arabic_ot.ass`, `08_embedded_fonts_uu.ass`, `19_dialogue_dynamic.ass` (`\fad` + `\t(\c)` + `\kf`).
-        *   *`typesetting` (10):* `09_drawing_p1_spline.ass`, `10_transform_3d_org.ass`, `11_anim_t_move_fad.ass`, `12_blur_be_large_sigma.ass`, `13_clip_rect_vector.ass`, `14_karaoke_k_kf_rtl.ass`, `15_collisions_normal.ass`, `16_heavy_typeset_combo.ass`, `17_v11_p2_ko_kt.ass`, `18_v11_collisions_reverse.ass`.
+        *   *`dialogue` (11 fixture / 13 baris):* `01_dialogue_latin.ass`, `02_pos_an1_9.ass`, `03_bord_shad_box3.ass`, `04_wrap_styles_0_3.ass`, `05_trailing_space_vs_h.ass`, `06_cjk_latin_fallback.ass`, `07_bidi_arabic_ot.ass`, `08_embedded_fonts_uu.ass`, `19_dialogue_dynamic.ass` (`\fad` + `\t(\c)` + `\kf`, 3 timestamp), `20_v4_styles_legacy.ass` (legacy `[V4 Styles]`, `AlphaLevel`, alignment quirk), `22_v11_legacy_a_alignment.ass` (`\a` legacy quirk).
+        *   *`typesetting` (11 fixture / 12 baris):* `09_drawing_p1_spline.ass`, `10_transform_3d_org.ass`, `11_anim_t_move_fad.ass`, `12_blur_be_large_sigma.ass`, `13_clip_rect_vector.ass`, `14_karaoke_k_kf_rtl.ass`, `15_collisions_normal.ass`, `16_heavy_typeset_combo.ass`, `17_v11_p2_ko_kt.ass` (`\p2`/`\p3`/`\p4` + `\ko`/`\kt`, 2 timestamp), `18_v11_collisions_reverse.ass`, `21_v11_semi_border_alpha.ass` (Q2 semi-transparent `\3a`).
         *   Font terbuka (`fixtures/fonts/`): `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`, `NotoSans-Italic.ttf`, `NotoSansCJKjp-Regular.otf`, `NotoSansArabic-Regular.ttf`, `LiberationSans-Regular.ttf`, beserta `OFL.txt`/`LICENSE`.
         *   Skrip pembuat media smoke test `fixtures/sample.mkv` (trek ASS + attachment font) & `fixtures/sample.mp4` (3s `1920×1080` testsrc via `ffmpeg -f lavfi`).
 
@@ -409,7 +409,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
     *   `test -z "$(cargo tree --workspace --exclude ass-diff-test -d | grep '^read-fonts ' || true)"`
     *   `cargo audit && cargo deny check`
 *   **Unit, ABI Layout, Probe & Fuzz Tests:**
-    *   `cargo test --workspace --exclude ass-diff-test` — mencakup: konflik tag (*first-wins* vs *last-wins*, `\r`, `\clip` di dalam/luar `\t`), `\N`/`\n`/`\h`, UUencode bounds (`64 MiB`/`256 MiB`, byte invalid), `ReadOrder` negatif/`>= 1_000_000_000`/FIFO ring `65_536`, cap `100_000` event & `1 MiB` baris, `\t` nesting `<= 4`, `scale_x = scale_y / par`, `ScaledBorderAndShadow` yes/no + `\be` non-scaling, `WrapStyle 0..3` + CJK + trailing `0x20` vs `\h`, UAX #9 → shaping → wrap → reorder, `\fad`/`\fade` `(255 - alpha)`, `Collisions: Normal` termasuk `\an4..6`, `\p1` B-spline + cull `> 16_384`, 3D near-plane clipping + faux italic Y-up flip, blur Gaussian vs 3-pass box + expand-before-blur, border `max` + `saturating_sub`, `BorderStyle = 3`, karaoke `\kf` RTL, `font_generation` invalidation, `NULL` `detect_change`, `ass_process_chunk` non-NUL-terminated, `catch_unwind` fallback, serta warning skip `[V4 Styles]`/`\p2..\p4`/`\ko`/`\kt`/`Collisions: Reverse`.
+    *   `cargo test --workspace --exclude ass-diff-test` — mencakup: konflik tag (*first-wins* vs *last-wins*, `\r`, `\clip` di dalam/luar `\t`), `\N`/`\n`/`\h`, UUencode bounds (`64 MiB`/`256 MiB`, byte invalid), `ReadOrder` negatif/`>= 1_000_000_000`/FIFO ring `65_536`, cap `100_000` event & `1 MiB` baris, `\t` nesting `<= 4`, `scale_x = scale_y / par`, `ScaledBorderAndShadow` yes/no + `\be` non-scaling, `WrapStyle 0..3` + CJK + trailing `0x20` vs `\h`, UAX #9 → shaping → wrap → reorder, `\fad`/`\fade` `(255 - alpha)`, `Collisions: Normal` termasuk `\an4..6`, `\p1` B-spline + cull `> 16_384`, 3D near-plane clipping + faux italic Y-up flip, blur Gaussian vs 3-pass box + expand-before-blur, border `max` + `saturating_sub`, `BorderStyle = 3`, karaoke `\kf` RTL, `font_generation` invalidation, `NULL` `detect_change`, `ass_process_chunk` non-NUL-terminated, `catch_unwind` fallback, `[V4 Styles]` + `AlphaLevel`/alignment quirk, `\p2..\p4`, `\ko`/`\kt`, `YCbCr Matrix` enum/ABI round-trip, path font Linux/macOS/Windows + scanner case-insensitive.
     *   `cargo test -p ass-diff-test --test abi_layout`
     *   `gcc crates/ass-diff-test/tests/dlopen_probe.c -ldl -o target/dlopen_probe && ./target/dlopen_probe`
     *   `cargo +nightly fuzz run --fuzz-dir crates/ass-core/fuzz fuzz_parse -- -max_total_time=300 -rss_limit_mb=512` (Fase 1 & Fase 3; 0 crash/OOM diamati dalam 300 detik).
