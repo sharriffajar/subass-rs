@@ -6,19 +6,34 @@ fuzz_target!(|data: &[u8]| {
     if data.is_empty() {
         return;
     }
-    match data[0] % 3 {
+    let payload = &data[1..];
+    match data[0] % 6 {
         0 => {
-            let _ = ass_core::parser::parse_script(&data[1..]);
+            let _ = ass_core::parser::parse_script(payload);
         }
         1 => {
-            let s = String::from_utf8_lossy(&data[1..]);
-            let _ = ass_core::parser::strip_override_blocks(&s);
+            let s = String::from_utf8_lossy(payload);
+            let _ = ass_core::parser::parse_text_runs(&s);
+        }
+        2 => {
+            let s = String::from_utf8_lossy(payload);
+            let lines: Vec<&str> = s.lines().collect();
+            let _ = ass_core::parser::decode_ass_font(&lines);
+        }
+        3 => {
+            let mut priv_state = ass_core::parser::TrackPriv::new();
+            let _ = ass_core::parser::parse_chunk(&mut priv_state, payload, 0, 1000, &[], 0);
+        }
+        4 => {
+            let _ = ass_core::parser::parse_data(payload, &[], &[]);
         }
         _ => {
+            let s = String::from_utf8_lossy(payload);
+            let _ = ass_core::parser::strip_override_blocks(&s);
             let mut priv_state = ass_core::parser::TrackPriv::new();
-            if data.len() >= 9 {
+            if payload.len() >= 8 {
                 let mut buf = [0u8; 8];
-                buf.copy_from_slice(&data[1..9]);
+                buf.copy_from_slice(&payload[..8]);
                 let _ = priv_state.record_read_order(i64::from_le_bytes(buf));
             }
         }

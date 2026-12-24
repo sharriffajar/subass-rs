@@ -159,7 +159,7 @@ impl Renderer {
         now_ms: i64,
     ) -> (&[RenderedImage], ChangeKind) {
         let layout_frame = layout::layout_frame(lib, track, &self.cfg, now_ms);
-        self.last_images = raster::rasterize_frame(lib, &layout_frame, &self.cfg);
+        self.last_images = raster::rasterize_frame(lib, &layout_frame, &track.fonts, &self.cfg);
         (&self.last_images, ChangeKind::Content)
     }
 }

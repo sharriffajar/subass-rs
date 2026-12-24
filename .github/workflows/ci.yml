@@ -60,4 +60,5 @@ jobs:
       - name: Clippy and run ass-diff-test
         run: |
           cargo clippy -p ass-diff-test --all-targets -- -D warnings
-          cargo run -p ass-diff-test --release -- --fixtures fixtures/ --out target/diff/
+          cargo build -p ass-diff-test --release
+          ./target/release/ass-diff-test --fixtures fixtures/ --out target/diff/

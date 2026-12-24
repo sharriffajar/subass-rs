@@ -1,7 +1,15 @@
-//! Forgiving owned-data ASS parser (Fase 0 vertical slice: Script Info, V4+ Styles, Events).
+//! Forgiving owned-data ASS parser (Script Info, V4+ Styles, Events, Fonts, chunks, override tags).
+
+pub mod chunk;
+pub mod tags;
+pub mod uudecode;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+
+pub use chunk::{parse_chunk, parse_data};
+pub use tags::{parse_text_runs, ClipShape, KaraokeKind, OverrideTag, TextSegment};
+pub use uudecode::{decode_ass_font, encode_ass_font, MAX_FONT_BYTES, MAX_TRACK_FONT_BYTES};
 
 /// Maximum length of a single input line (1 MiB).
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -22,6 +30,7 @@ pub struct ScriptInfo {
     pub wrap_style: i32,
     pub scaled_border_and_shadow: bool,
     pub collisions_reverse: bool,
+    pub kerning: bool,
 }
 
 impl Default for ScriptInfo {
@@ -34,6 +43,7 @@ impl Default for ScriptInfo {
             wrap_style: 0,
             scaled_border_and_shadow: true,
             collisions_reverse: false,
+            kerning: false,
         }
     }
 }
@@ -158,12 +168,13 @@ impl TrackPriv {
     }
 }
 
-/// Complete parsed track snapshot used by `ass-core::Renderer` in Fase 0.
+/// Complete parsed track snapshot used by `ass-core::Renderer`.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedTrack {
     pub info: ScriptInfo,
     pub styles: Vec<StyleData>,
     pub events: Vec<EventData>,
+    pub fonts: Vec<EmbeddedFont>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +184,7 @@ enum Section {
     V4PlusStyles,
     V4StylesIgnored,
     Events,
-    FontsIgnored,
+    Fonts,
 }
 
 /// Parse a full ASS script from UTF-8 bytes (lossy fallback for invalid bytes).
@@ -185,6 +196,30 @@ pub fn parse_script(input: &[u8]) -> ParsedTrack {
     let mut style_format: Vec<String> = Vec::new();
     let mut event_format: Vec<String> = Vec::new();
     let mut next_read_order = 0i64;
+    let mut cur_font_name: Option<String> = None;
+    let mut cur_font_lines: Vec<&str> = Vec::new();
+    let mut total_font_bytes = 0usize;
+
+    let flush_font = |name_opt: &mut Option<String>,
+                      lines: &mut Vec<&str>,
+                      fonts: &mut Vec<EmbeddedFont>,
+                      total: &mut usize| {
+        if let Some(name) = name_opt.take()
+            && !lines.is_empty()
+            && let Some(decoded) = decode_ass_font(lines)
+        {
+            if total.saturating_add(decoded.len()) <= MAX_TRACK_FONT_BYTES {
+                *total += decoded.len();
+                fonts.push(EmbeddedFont {
+                    name,
+                    data: Arc::from(decoded),
+                });
+            } else {
+                tracing::warn!(name, "track embedded font limit (256 MiB) exceeded");
+            }
+        }
+        lines.clear();
+    };
 
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -193,23 +228,41 @@ pub fn parse_script(input: &[u8]) -> ParsedTrack {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(';') {
+        if trimmed.is_empty() || (section != Section::Fonts && trimmed.starts_with(';')) {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let hdr = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            section = match hdr.as_str() {
-                "script info" => Section::ScriptInfo,
-                "v4+ styles" => Section::V4PlusStyles,
-                "v4 styles" => {
-                    tracing::warn!("legacy [V4 Styles] ignored in v1.0");
-                    Section::V4StylesIgnored
-                }
-                "events" => Section::Events,
-                "fonts" => Section::FontsIgnored,
-                _ => Section::None,
-            };
-            continue;
+            let known = matches!(
+                hdr.as_str(),
+                "script info"
+                    | "v4+ styles"
+                    | "v4 styles"
+                    | "events"
+                    | "fonts"
+                    | "graphics"
+                    | "aegisub project garbage"
+            );
+            if section != Section::Fonts || known {
+                flush_font(
+                    &mut cur_font_name,
+                    &mut cur_font_lines,
+                    &mut track.fonts,
+                    &mut total_font_bytes,
+                );
+                section = match hdr.as_str() {
+                    "script info" => Section::ScriptInfo,
+                    "v4+ styles" => Section::V4PlusStyles,
+                    "v4 styles" => {
+                        tracing::warn!("legacy [V4 Styles] ignored in v1.0");
+                        Section::V4StylesIgnored
+                    }
+                    "events" => Section::Events,
+                    "fonts" => Section::Fonts,
+                    _ => Section::None,
+                };
+                continue;
+            }
         }
 
         match section {
@@ -229,15 +282,37 @@ pub fn parse_script(input: &[u8]) -> ParsedTrack {
                         tracing::warn!("event limit reached; skipping remaining events");
                         continue;
                     }
-                    if let Some(ev) = parse_dialogue_line(rest, &event_format, &track.styles, next_read_order) {
+                    if let Some(ev) =
+                        parse_dialogue_line(rest, &event_format, &track.styles, next_read_order)
+                    {
                         next_read_order += 1;
                         track.events.push(ev);
                     }
                 }
             }
-            Section::None | Section::V4StylesIgnored | Section::FontsIgnored => {}
+            Section::Fonts => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "fontname:") {
+                    flush_font(
+                        &mut cur_font_name,
+                        &mut cur_font_lines,
+                        &mut track.fonts,
+                        &mut total_font_bytes,
+                    );
+                    cur_font_name = Some(rest.trim().to_string());
+                } else if cur_font_name.is_some() {
+                    cur_font_lines.push(trimmed);
+                }
+            }
+            Section::None | Section::V4StylesIgnored => {}
         }
     }
+
+    flush_font(
+        &mut cur_font_name,
+        &mut cur_font_lines,
+        &mut track.fonts,
+        &mut total_font_bytes,
+    );
 
     if track.styles.is_empty() {
         track.styles.push(StyleData::default());
@@ -270,7 +345,8 @@ pub fn strip_override_blocks(text: &str) -> String {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
-    if s.len() >= prefix_lower.len() && s[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower) {
+    let head = s.get(..prefix_lower.len())?;
+    if head.eq_ignore_ascii_case(prefix_lower) {
         Some(&s[prefix_lower.len()..])
     } else {
         None
@@ -297,6 +373,9 @@ fn parse_script_info_line(line: &str, info: &mut ScriptInfo) {
             if info.collisions_reverse {
                 tracing::warn!("Collisions: Reverse falls back to Normal in v1.0");
             }
+        }
+        "kerning" => {
+            info.kerning = val.eq_ignore_ascii_case("yes") || val == "1";
         }
         _ => {}
     }
@@ -369,7 +448,7 @@ fn parse_timestamp_ms(s: &str) -> Option<i64> {
     let cs: i64 = match frac_s.len() {
         0 => 0,
         1 => frac_s.parse::<i64>().ok()? * 10,
-        _ => frac_s[..2].parse::<i64>().ok()?,
+        _ => frac_s.get(..2)?.parse::<i64>().ok()?,
     };
     Some((((h * 60 + m) * 60 + sec) * 1000) + cs * 10)
 }
@@ -477,5 +556,88 @@ mod tests {
         assert_eq!(track.styles.len(), 1);
         assert_eq!(track.events.len(), 1);
         assert_eq!(track.events[0].duration_ms, 5000);
+    }
+
+    #[test]
+    fn embedded_fonts_uu_renders_without_system_fonts() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/08_embedded_fonts_uu.ass");
+        let bytes = std::fs::read(&path).expect("08_embedded_fonts_uu.ass missing");
+        let track = parse_script(&bytes);
+        assert_eq!(track.fonts.len(), 1);
+        assert_eq!(track.fonts[0].name, "LiberationSans-Regular_0.ttf");
+        assert!(track.fonts[0].data.len() > 100_000);
+
+        let lib = crate::Library::new(crate::LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: Vec::new(),
+            ..Default::default()
+        });
+        let (fid, _, _) = lib
+            .resolve_with_embedded("Liberation Sans", 400, false, &track.fonts)
+            .expect("embedded font should resolve");
+        assert!(fid.is_track_embedded());
+
+        let mut renderer = crate::Renderer::new(crate::RenderConfig {
+            frame_w: 1280,
+            frame_h: 720,
+            storage_w: 1280,
+            storage_h: 720,
+            ..Default::default()
+        });
+        let (imgs, _) = renderer.render_frame(&lib, &track, 1000);
+        assert!(!imgs.is_empty());
+    }
+
+    #[test]
+    fn deterministic_parser_stress_no_panic() {
+        let seeds: &[&[u8]] = &[
+            b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,D,,0,0,0,,{\\rX\\fnA\\pos(1,2)\\t(\\t(\\fs99999))}Hi\\N\\h",
+            b"{\\1c&HFFFFFF&\\clip(1,2,3,4)\\iclip(m 0 0 l 1 1)\\fade(1,2,3,4,5,6,7)\\p4}abc",
+            b"-1,0,Default,,0,0,0,,neg",
+            b"0,0,Default,,0,0,0,,{\\t(0,100,1,\\c&H00FF00&)}ok",
+            b"[Fonts]\nfontname: broken.ttf\n!!!\x7f\x00\xff",
+        ];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for i in 0..50_000usize {
+            let mut buf = seeds[i % seeds.len()].to_vec();
+            let muts = (next() % 4) as usize;
+            for _ in 0..muts {
+                if !buf.is_empty() && (next() & 1) == 0 {
+                    let idx = (next() as usize) % buf.len();
+                    buf[idx] = (next() & 0xFF) as u8;
+                } else if buf.len() < 256 {
+                    let idx = (next() as usize) % (buf.len() + 1);
+                    buf.insert(idx, (next() & 0xFF) as u8);
+                }
+            }
+            match i % 5 {
+                0 => {
+                    let _ = parse_script(&buf);
+                }
+                1 => {
+                    let s = String::from_utf8_lossy(&buf);
+                    let _ = parse_text_runs(&s);
+                }
+                2 => {
+                    let s = String::from_utf8_lossy(&buf);
+                    let lines: Vec<&str> = s.lines().collect();
+                    let _ = decode_ass_font(&lines);
+                }
+                3 => {
+                    let mut p = TrackPriv::new();
+                    let _ = parse_chunk(&mut p, &buf, 0, 500, &[], 0);
+                }
+                _ => {
+                    let _ = parse_data(&buf, &[], &[]);
+                }
+            }
+        }
     }
 }

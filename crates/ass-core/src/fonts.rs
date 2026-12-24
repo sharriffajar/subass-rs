@@ -1,20 +1,37 @@
-//! Pure-Rust font scanner, lazy loader, and family resolver (zero `libfontconfig`).
+//! Pure-Rust font scanner, lazy `cmap` coverage, alias map, and per-char fallback (zero `libfontconfig`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use read_fonts::types::NameId;
 use read_fonts::{FileRef, TableProvider};
+use skrifa::MetadataProvider;
 
+use crate::parser::EmbeddedFont;
 use crate::LibraryConfig;
 
 /// Stable handle to an indexed font face.
+///
+/// High bit (`0x8000_0000`) marks a track-embedded font from `[Fonts]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontId(pub u32);
 
-#[derive(Debug, Clone)]
+pub const TRACK_FONT_FLAG: u32 = 0x8000_0000;
+
+impl FontId {
+    pub fn track_embedded(idx: u32) -> Self {
+        Self(TRACK_FONT_FLAG | idx)
+    }
+
+    pub fn is_track_embedded(self) -> bool {
+        (self.0 & TRACK_FONT_FLAG) != 0
+    }
+}
+
+/// Compact metadata extracted from a font face without eagerly parsing `cmap`.
+#[derive(Debug)]
 pub struct FontFace {
     pub id: FontId,
     pub path: Option<PathBuf>,
@@ -22,6 +39,7 @@ pub struct FontFace {
     pub names_lower: Vec<String>,
     pub weight: u16,
     pub italic: bool,
+    pub cmap_ranges: OnceLock<Vec<(u32, u32)>>,
 }
 
 /// Shared pure-Rust font library (no `libfontconfig`, no `unsafe`).
@@ -101,6 +119,7 @@ impl Library {
                     names_lower: names,
                     weight,
                     italic,
+                    cmap_ranges: OnceLock::new(),
                 });
                 self.mem_bytes.insert(id, Arc::clone(&arc));
                 added = true;
@@ -120,6 +139,22 @@ impl Library {
         self.font_generation = self.font_generation.wrapping_add(1);
     }
 
+    /// Resolve a font face by name, weight, and italic, preferring track-embedded `[Fonts]`.
+    pub fn resolve_with_embedded(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        embedded: &[EmbeddedFont],
+    ) -> Option<(FontId, u16, bool)> {
+        let target = family.trim().to_ascii_lowercase();
+        if let Some((idx, w, it)) = match_embedded(&target, weight, italic, embedded) {
+            return Some((FontId::track_embedded(idx as u32), w, it));
+        }
+        let face = self.resolve(family, weight, italic)?;
+        Some((face.id, face.weight, face.italic))
+    }
+
     pub fn resolve(&self, family: &str, weight: u16, italic: bool) -> Option<&FontFace> {
         if self.faces.is_empty() {
             return None;
@@ -135,7 +170,7 @@ impl Library {
                 }
                 let mem_penalty = if face.path.is_some() { 1 } else { 0 };
                 let weight_diff = (face.weight as i32 - weight as i32).unsigned_abs();
-                let italic_penalty = if face.italic != italic { 500 } else { 0 };
+                let italic_penalty = if face.italic != italic { 100 } else { 0 };
                 let score = weight_diff + italic_penalty + mem_penalty;
                 if best.is_none_or(|(_, s)| score < s) {
                     best = Some((face, score));
@@ -146,6 +181,100 @@ impl Library {
             }
         }
         self.faces.first()
+    }
+
+    /// Check whether a font face maps `ch` to a non-zero glyph (lazily parses `cmap`).
+    pub fn has_char(&self, id: FontId, ch: char, embedded: &[EmbeddedFont]) -> bool {
+        if id.is_track_embedded() {
+            let Some((bytes, idx)) = self.font_bytes_with_embedded(id, embedded) else {
+                return false;
+            };
+            return skrifa::FontRef::from_index(&bytes, idx)
+                .ok()
+                .and_then(|f| f.charmap().map(ch))
+                .is_some_and(|g| g.to_u32() != 0);
+        }
+        let Some(face) = self.faces.iter().find(|f| f.id == id) else {
+            return false;
+        };
+        let ranges = face.cmap_ranges.get_or_init(|| {
+            let Some((bytes, idx)) = self.font_bytes(id) else {
+                return Vec::new();
+            };
+            build_cmap_ranges(&bytes, idx)
+        });
+        ranges_contain(ranges, ch as u32)
+    }
+
+    /// Pick a font face covering `ch`, keeping `primary` when supported.
+    pub fn fallback_for_char(
+        &self,
+        primary: FontId,
+        ch: char,
+        weight: u16,
+        italic: bool,
+        embedded: &[EmbeddedFont],
+    ) -> (FontId, u16, bool) {
+        if self.has_char(primary, ch, embedded) {
+            return self.face_meta(primary, embedded).unwrap_or((primary, weight, italic));
+        }
+        for (idx, ef) in embedded.iter().enumerate() {
+            let id = FontId::track_embedded(idx as u32);
+            if id != primary && self.has_char(id, ch, embedded) {
+                let (w, it) = read_fonts::FontRef::from_index(&ef.data, 0)
+                    .ok()
+                    .map(|f| {
+                        let (_, w, it) = extract_face_metadata(&f);
+                        (w, it)
+                    })
+                    .unwrap_or((400, false));
+                return (id, w, it);
+            }
+        }
+        let mut best: Option<(&FontFace, u32)> = None;
+        for face in &self.faces {
+            if face.id == primary {
+                continue;
+            }
+            if !self.has_char(face.id, ch, embedded) {
+                continue;
+            }
+            let mem_penalty = if face.path.is_some() { 1 } else { 0 };
+            let weight_diff = (face.weight as i32 - weight as i32).unsigned_abs();
+            let italic_penalty = if face.italic != italic { 500 } else { 0 };
+            let score = weight_diff + italic_penalty + mem_penalty;
+            if best.is_none_or(|(_, s)| score < s) {
+                best = Some((face, score));
+            }
+        }
+        if let Some((face, _)) = best {
+            (face.id, face.weight, face.italic)
+        } else {
+            self.face_meta(primary, embedded).unwrap_or((primary, weight, italic))
+        }
+    }
+
+    pub fn face_meta(&self, id: FontId, embedded: &[EmbeddedFont]) -> Option<(FontId, u16, bool)> {
+        if id.is_track_embedded() {
+            let ef = embedded.get((id.0 & !TRACK_FONT_FLAG) as usize)?;
+            let font = read_fonts::FontRef::from_index(&ef.data, 0).ok()?;
+            let (_, w, it) = extract_face_metadata(&font);
+            return Some((id, w, it));
+        }
+        let f = self.faces.iter().find(|f| f.id == id)?;
+        Some((f.id, f.weight, f.italic))
+    }
+
+    pub fn font_bytes_with_embedded(
+        &self,
+        id: FontId,
+        embedded: &[EmbeddedFont],
+    ) -> Option<(Arc<[u8]>, u32)> {
+        if id.is_track_embedded() {
+            let ef = embedded.get((id.0 & !TRACK_FONT_FLAG) as usize)?;
+            return Some((Arc::clone(&ef.data), 0));
+        }
+        self.font_bytes(id)
     }
 
     pub fn font_bytes(&self, id: FontId) -> Option<(Arc<[u8]>, u32)> {
@@ -227,11 +356,83 @@ impl Library {
                         names_lower,
                         weight,
                         italic,
+                        cmap_ranges: OnceLock::new(),
                     });
                 }
             }
         }
     }
+}
+
+fn match_embedded(
+    target_lower: &str,
+    weight: u16,
+    italic: bool,
+    embedded: &[EmbeddedFont],
+) -> Option<(usize, u16, bool)> {
+    let mut best: Option<(usize, u16, bool, u32)> = None;
+    for (idx, ef) in embedded.iter().enumerate() {
+        let Ok(font) = read_fonts::FontRef::from_index(&ef.data, 0) else {
+            continue;
+        };
+        let (mut names, fw, fit) = extract_face_metadata(&font);
+        let hint = ef.name.trim().to_ascii_lowercase();
+        if !hint.is_empty() && !names.contains(&hint) {
+            names.push(hint);
+        }
+        if !names.iter().any(|n| n == target_lower) {
+            continue;
+        }
+        let score = (fw as i32 - weight as i32).unsigned_abs() + if fit != italic { 100 } else { 0 };
+        if best.is_none_or(|(_, _, _, s)| score < s) {
+            best = Some((idx, fw, fit, score));
+        }
+    }
+    best.map(|(i, w, it, _)| (i, w, it))
+}
+
+fn build_cmap_ranges(bytes: &[u8], face_index: u32) -> Vec<(u32, u32)> {
+    let Ok(font) = skrifa::FontRef::from_index(bytes, face_index) else {
+        return Vec::new();
+    };
+    let mut cps: Vec<u32> = font
+        .charmap()
+        .mappings()
+        .filter_map(|(cp, gid)| (gid.to_u32() != 0).then_some(cp))
+        .collect();
+    if cps.is_empty() {
+        return Vec::new();
+    }
+    cps.sort_unstable();
+    cps.dedup();
+    let mut ranges = Vec::new();
+    let mut start = cps[0];
+    let mut end = cps[0];
+    for cp in cps.into_iter().skip(1) {
+        if cp == end + 1 {
+            end = cp;
+        } else {
+            ranges.push((start, end));
+            start = cp;
+            end = cp;
+        }
+    }
+    ranges.push((start, end));
+    ranges
+}
+
+fn ranges_contain(ranges: &[(u32, u32)], cp: u32) -> bool {
+    ranges
+        .binary_search_by(|&(s, e)| {
+            if cp < s {
+                std::cmp::Ordering::Greater
+            } else if cp > e {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 fn default_linux_font_dirs() -> Vec<PathBuf> {
@@ -255,7 +456,7 @@ fn alias_candidates(lower_name: &str) -> &'static [&'static str] {
         }
         "serif" | "times new roman" => &["liberation serif", "dejavu serif", "noto serif"],
         "monospace" | "courier new" => &["liberation mono", "dejavu sans mono"],
-        "ms gothic" | "meiryo" | "yu gothic" => &["noto sans cjk jp", "wqy-zenhei"],
+        "ms gothic" | "meiryo" | "yu gothic" => &["ipagothic", "noto sans cjk jp", "wqy-zenhei"],
         _ => &[],
     }
 }

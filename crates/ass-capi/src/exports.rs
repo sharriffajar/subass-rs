@@ -78,6 +78,7 @@ unsafe fn track_to_parsed(track: &ASS_Track) -> ParsedTrack {
         wrap_style: track.WrapStyle,
         scaled_border_and_shadow: track.ScaledBorderAndShadow != 0,
         collisions_reverse: false,
+        kerning: track.Kerning != 0,
     };
     let mut styles = Vec::new();
     if !track.styles.is_null() && track.n_styles > 0 {
@@ -131,20 +132,32 @@ unsafe fn track_to_parsed(track: &ASS_Track) -> ParsedTrack {
             });
         }
     }
+    let fonts = if !track.parser_priv.is_null() {
+        let p = unsafe { &*(track.parser_priv as *const TrackPriv) };
+        p.fonts.clone()
+    } else {
+        Vec::new()
+    };
     ParsedTrack {
         info,
         styles,
         events,
+        fonts,
     }
 }
 
 unsafe fn populate_track_from_parsed(track: &mut ASS_Track, parsed: ParsedTrack) {
+    if !track.parser_priv.is_null() && !parsed.fonts.is_empty() {
+        let p = unsafe { &mut *(track.parser_priv as *mut TrackPriv) };
+        p.fonts.extend(parsed.fonts);
+    }
     track.PlayResX = parsed.info.play_res_x;
     track.PlayResY = parsed.info.play_res_y;
     track.LayoutResX = parsed.info.layout_res_x;
     track.LayoutResY = parsed.info.layout_res_y;
     track.WrapStyle = parsed.info.wrap_style;
     track.ScaledBorderAndShadow = i32::from(parsed.info.scaled_border_and_shadow);
+    track.Kerning = i32::from(parsed.info.kerning);
     track.track_type = TRACK_TYPE_ASS;
     for st in parsed.styles {
         let sid = unsafe { ass_alloc_style(track) };
@@ -663,38 +676,49 @@ pub unsafe extern "C" fn ass_process_chunk(
             return;
         }
         let slice = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
-        let line = String::from_utf8_lossy(slice);
-        let parts: Vec<&str> = line.splitn(9, ',').collect();
-        if parts.len() < 9 {
+        let t = unsafe { &mut *track };
+        if t.parser_priv.is_null() {
             return;
         }
-        let Ok(read_order) = parts[0].trim().parse::<i64>() else {
+        let style_datas: Vec<StyleData> = if !t.styles.is_null() && t.n_styles > 0 {
+            let ss = unsafe { std::slice::from_raw_parts(t.styles, t.n_styles as usize) };
+            ss.iter()
+                .map(|s| StyleData {
+                    name: unsafe { c_str_to_string(s.Name) },
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let p = unsafe { &mut *(t.parser_priv as *mut TrackPriv) };
+        let Some(ev_data) = ass_core::parser::parse_chunk(
+            p,
+            slice,
+            timecode,
+            duration,
+            &style_datas,
+            t.n_events.max(0) as usize,
+        ) else {
             return;
         };
-        let t = unsafe { &mut *track };
-        if !t.parser_priv.is_null() {
-            let p = unsafe { &mut *(t.parser_priv as *mut TrackPriv) };
-            if !p.record_read_order(read_order) {
-                return;
-            }
-        }
         let eid = unsafe { ass_alloc_event(track) };
         if eid < 0 {
             return;
         }
         let ev = unsafe { &mut *t.events.add(eid as usize) };
-        ev.Start = timecode;
-        ev.Duration = duration;
-        ev.ReadOrder = read_order as c_int;
-        ev.Layer = parts[1].trim().parse().unwrap_or(0);
-        ev.Style = 0;
-        ev.MarginL = parts[4].trim().parse().unwrap_or(0);
-        ev.MarginR = parts[5].trim().parse().unwrap_or(0);
-        ev.MarginV = parts[6].trim().parse().unwrap_or(0);
+        ev.Start = ev_data.start_ms;
+        ev.Duration = ev_data.duration_ms;
+        ev.ReadOrder = ev_data.read_order as c_int;
+        ev.Layer = ev_data.layer;
+        ev.Style = ev_data.style_idx as c_int;
+        ev.MarginL = ev_data.margin_l;
+        ev.MarginR = ev_data.margin_r;
+        ev.MarginV = ev_data.margin_v;
         unsafe {
-            ev.Name = c_strdup(parts[3].trim());
-            ev.Effect = c_strdup(parts[7].trim());
-            ev.Text = c_strdup(parts[8]);
+            ev.Name = c_strdup(&ev_data.name);
+            ev.Effect = c_strdup(&ev_data.effect);
+            ev.Text = c_strdup(&ev_data.text);
         }
     }));
 }
@@ -808,4 +832,71 @@ pub unsafe extern "C" fn ass_render_frame(
         }
         ptr::null_mut()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn streaming_chunk_and_render_roundtrip() {
+        let fonts_dir = CString::new(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/fonts")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .unwrap();
+        let header = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+        let valid_chunk = b"1,0,Default,,0,0,0,,Streamed line!";
+        let neg_chunk = b"-5,0,Default,,0,0,0,,Should reject";
+        let dup_chunk = b"1,0,Default,,0,0,0,,Duplicate";
+
+        unsafe {
+            let lib = ass_library_init();
+            assert!(!lib.is_null());
+            ass_set_fonts_dir(lib, fonts_dir.as_ptr());
+            let renderer = ass_renderer_init(lib);
+            assert!(!renderer.is_null());
+            ass_set_frame_size(renderer, 1280, 720);
+            ass_set_fonts(renderer, ptr::null(), ptr::null(), 0, ptr::null(), 1);
+
+            let track = ass_new_track(lib);
+            assert!(!track.is_null());
+            ass_process_codec_private(track, header.as_ptr() as *mut c_char, header.len() as c_int);
+            // Buffers are passed without NUL terminators.
+            ass_process_chunk(
+                track,
+                neg_chunk.as_ptr() as *mut c_char,
+                neg_chunk.len() as c_int,
+                0,
+                2000,
+            );
+            ass_process_chunk(
+                track,
+                valid_chunk.as_ptr() as *mut c_char,
+                valid_chunk.len() as c_int,
+                0,
+                2000,
+            );
+            ass_process_chunk(
+                track,
+                dup_chunk.as_ptr() as *mut c_char,
+                dup_chunk.len() as c_int,
+                0,
+                2000,
+            );
+            assert_eq!((*track).n_events, 1);
+
+            let mut change = 0;
+            let img = ass_render_frame(renderer, track, 1000, &mut change);
+            assert!(!img.is_null());
+            assert_ne!(change, 0);
+
+            ass_free_track(track);
+            ass_renderer_done(renderer);
+            ass_library_done(lib);
+        }
+    }
 }

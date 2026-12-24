@@ -5,3 +5,59 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+[[fixture]]
+name = "02_pos_an1_9"
+file = "02_pos_an1_9.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "03_bord_shad_box3"
+file = "03_bord_shad_box3.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "04_wrap_styles_0_3"
+file = "04_wrap_styles_0_3.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "05_trailing_space_vs_h"
+file = "05_trailing_space_vs_h.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "06_cjk_latin_fallback"
+file = "06_cjk_latin_fallback.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "07_bidi_arabic_ot"
+file = "07_bidi_arabic_ot.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "08_embedded_fonts_uu"
+file = "08_embedded_fonts_uu.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
