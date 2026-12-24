@@ -7,14 +7,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ass-core = { path = "../ass-core" }
+ass-core = { path = "../ass-core", version = "0.1.0" }
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-ass-capi = { path = "../ass-capi" }
+ass-capi = { path = "../ass-capi", version = "0.1.0" }
 
 [build-dependencies]
 pkg-config.workspace = true
