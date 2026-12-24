@@ -141,3 +141,11 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+[[fixture]]
+name = "19_dialogue_dynamic"
+file = "19_dialogue_dynamic.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [200, 700, 1500]

@@ -25,20 +25,22 @@ pub fn run_bench(fixtures_dir: &Path, cache_enabled: bool, category_filter: Opti
     });
 
     let cases = [
-        ("dialogue", "01_dialogue_latin.ass", 1920, 1080, 1000i64, false, 2.0f64),
-        ("typesetting", "16_heavy_typeset_combo.ass", 1920, 1080, 1800i64, false, 10.0f64),
-        ("static", "01_dialogue_latin.ass", 1920, 1080, 1000i64, true, 0.1f64),
-        ("dialogue_4k", "01_dialogue_latin.ass", 3840, 2160, 1000i64, false, 4.0f64),
-        ("typeset_4k", "16_heavy_typeset_combo.ass", 3840, 2160, 1800i64, false, 40.0f64),
+        ("dialogue", "dialogue", "01_dialogue_latin.ass", 1920, 1080, 1000i64, false, 2.0f64),
+        ("dialogue_dynamic", "dialogue", "19_dialogue_dynamic.ass", 1920, 1080, 600i64, false, 2.0f64),
+        ("typesetting", "typesetting", "16_heavy_typeset_combo.ass", 1920, 1080, 1800i64, false, 10.0f64),
+        ("static", "static", "01_dialogue_latin.ass", 1920, 1080, 1000i64, true, 0.1f64),
+        ("dialogue_4k", "dialogue", "01_dialogue_latin.ass", 3840, 2160, 1000i64, false, 4.0f64),
+        ("dialogue_dynamic_4k", "dialogue", "19_dialogue_dynamic.ass", 3840, 2160, 600i64, false, 4.0f64),
+        ("typeset_4k", "typesetting", "16_heavy_typeset_combo.ass", 3840, 2160, 1800i64, false, 40.0f64),
     ];
 
     println!(
         "=== subass-rs bench (single-thread release, cache_enabled={cache_enabled}) ==="
     );
     let mut all_ok = true;
-    for (cat, file, w, h, t_ms, static_repeat, target_ms) in cases {
+    for (cat, group, file, w, h, t_ms, static_repeat, target_ms) in cases {
         if let Some(f) = category_filter
-            && f != cat
+            && f != group
         {
             continue;
         }
@@ -79,13 +81,24 @@ pub fn run_bench(fixtures_dir: &Path, cache_enabled: bool, category_filter: Opti
         let med = median_ms(&mut samples);
         let min = samples[0];
         let p95 = samples[95];
-        let ok = if cache_enabled { med <= target_ms } else { true };
+        let ok = if cache_enabled {
+            med <= target_ms && p95 <= target_ms
+        } else {
+            true
+        };
         if !ok {
             all_ok = false;
         }
+        let label = if !cache_enabled {
+            "BASE"
+        } else if ok {
+            "OK"
+        } else {
+            "SLOW"
+        };
         println!(
-            "[{}] {:12} {:4}x{:<4} {:28} median={:.3}ms  min={:.3}ms  p95={:.3}ms  target<={:.2}ms  unchanged={}/100",
-            if ok { "OK" } else { "SLOW" },
+            "[{}] {:20} {:4}x{:<4} {:28} median={:.3}ms  min={:.3}ms  p95={:.3}ms  target<={:.2}ms  unchanged={}/100",
+            label,
             cat,
             w,
             h,

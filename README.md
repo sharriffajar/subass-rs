@@ -3,7 +3,7 @@
 Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in `libass.so.9` ABI compatibility for `mpv` and FFmpeg.
 
 *   **Design Doc:** [docs/designs/ass_pure_rust_renderer.md](docs/designs/ass_pure_rust_renderer.md)
-*   **Status:** Fase 0–3 implemented (v1.1–v1.2 compatibility, 18 fixtures; visual parity verification requires dev-only `libass`).
+*   **Status:** Fase 0–3 implemented (v1.1–v1.2 compatibility, 19 fixtures; visual parity verification requires dev-only `libass`).
 *   **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
 ## Workspace Crates

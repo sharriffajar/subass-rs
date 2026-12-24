@@ -65,7 +65,7 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 
 ### CUJ 3: Pengujian Regresi Visual Otomatis (`ass-diff-test`)
 
-*   **Given**: Lingkungan Linux dengan `libass` C referensi terpasang (dev-only) dan 18 fixture deterministik di `fixtures/` beserta font terbuka di `fixtures/fonts/`.
+*   **Given**: Lingkungan Linux dengan `libass` C referensi terpasang (dev-only) dan 19 fixture deterministik di `fixtures/` beserta font terbuka di `fixtures/fonts/`.
 *   **When**: Pengembang menjalankan `cargo run -p ass-diff-test --release -- --fixtures fixtures/ --out target/diff/`.
 *   **Then**: Harness mengomposit kedua output ke latar `#808080`, menghitung `SSIM_RGB` pada *padded union bounding box* dan `bbox_delta_px`, menulis `report.json` beserta PNG `ref | rust | diff` khusus fixture yang gagal, dan keluar dengan kode non-zero bila ada fixture di bawah ambang G3.
 
@@ -272,7 +272,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
     *   *Checkpoint:* seluruh fixture kategori `dialogue` lulus `bbox_delta_px <= 2` & `SSIM_RGB >= 0.96`; pemutaran MKV `mpv` (`--vo=image`) dan hardsub FFmpeg lulus exit 0 dengan subtitle ter-render; 0 crash/OOM diamati pada fuzz 300s.
 *   **Fase 2 (Minggu 7–11) — Vector & Effects:**
     *   Implementasi `\p1` (`m, n, l, b, s, p, c`, `\pbo`), transformasi 3D + homogeneous near-plane clipping (kalibrasi konstanta `z_cam` terhadap `ass-diff-test`), `\t`/`\move`/`\fad`/`\fade`, `\be` + blur dinamis (`sigma <= 2.0` Gaussian, `> 2.0` 3-pass sliding-window box blur), rect & vector `\clip`/`\iclip`, karaoke `\k`/`\kf`/`\K` dual-layer, dan `Collisions: Normal`.
-    *   *Checkpoint:* seluruh 18 fixture (`dialogue` dan `typesetting`) lulus ambang G3.
+    *   *Checkpoint:* seluruh 19 fixture (`dialogue` dan `typesetting`) lulus ambang G3.
 *   **Fase 3 (Minggu 12–16) — Benchmark, Targeted Caching & Hardening:**
     *   Ukur baseline *uncached* terlebih dahulu (`cargo run -p ass-diff-test --release -- --bench --no-cache`).
     *   Aktifkan `cache.rs` (pre-layout change check `0`/`2` dengan indeks interval terurut, LRU `64 MiB` OS font store, `OutlineCache` `16 MiB`, `GlyphBitmapCache` `32 MiB` khusus 2D tanpa `be`/`blur`).
@@ -377,19 +377,19 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
         *   *Track & Streaming:* `ass_new_track` (`null_mut()`), `ass_free_track` (`()`), `ass_alloc_style` (`-1`), `ass_alloc_event` (`-1`), `ass_free_style` (`()`), `ass_free_event` (`()`), `ass_process_codec_private` (`()`), `ass_process_data` (`()`), `ass_process_chunk` (memotong via `std::slice::from_raw_parts` memakai `size`, bukan `CStr`), `ass_flush_events` (`()`), `ass_set_check_readorder` (`()`), `ass_read_memory` (`null_mut()`), `ass_read_file` (`null_mut()`, menolak file `> 256 MiB`).
         *   *Tambahan hasil audit `docs/abi_symbols_lock.txt` Fase 0:* simbol seperti `ass_set_selective_style_override`, `ass_set_selective_style_override_enabled`, `ass_track_set_feature`, `ass_process_force_style`, `ass_step_sub`, dan `ass_read_styles` hanya ditambahkan sebagai implementasi/no-op aman bila muncul di `nm -D -u` binary target.
 
-#### 9. `crates/ass-diff-test/{Cargo.toml, build.rs, src/main.rs, src/ref_libass.rs, src/metrics.rs, src/bench.rs}`, `crates/ass-diff-test/tests/{abi_layout.rs, dlopen_probe.c}`, `fixtures/manifest.toml`, 16 fixture `.ass`, dan font terbuka (Create)
+#### 9. `crates/ass-diff-test/{Cargo.toml, build.rs, src/main.rs, src/ref_libass.rs, src/metrics.rs, src/bench.rs}`, `crates/ass-diff-test/tests/{abi_layout.rs, dlopen_probe.c}`, `fixtures/manifest.toml`, 19 fixture `.ass`, dan font terbuka (Create)
 
 *   **Type / Scope**: Crate dev-only (satu-satunya tempat `libass-dev`, `bindgen`, dan `dlopen_probe.c` hidup).
 *   **Proposed Changes**:
     *   `build.rs`: mencari `libass` via `pkg_config::probe_library("libass")`.
     *   `ref_libass.rs`: `unsafe extern "C"` minimal mencakup `ass_library_init`, `ass_set_fonts_dir`, `ass_set_extract_fonts`, `ass_renderer_init`, `ass_set_frame_size`, `ass_set_storage_size`, `ass_set_fonts(r, null(), sans_ptr, ASS_FONTPROVIDER_NONE, null(), 1)`, `ass_new_track`/`ass_read_file`, `ass_render_frame`, plus teardown (`ass_free_track`, `ass_renderer_done`, `ass_library_done`).
     *   `metrics.rs`: alpha-over premultiplied di atas latar `#808080`, **`SSIM_RGB` (hanya kanal R, G, B — bukan A!)** window seragam 8×8 (`C1 = (0.01*255)^2`, `C2 = (0.03*255)^2`) pada *padded union bounding box* (`+8 px`, `alpha > 0`; bila kosong keduanya = `1.0`, bila hanya satu kosong = `0.0`), `bbox_delta_px` = selisih koordinat tepi maksimum `max(|dx1|, |dy1|, |dx2|, |dy2|)` pada `alpha > 8`, `report.json` (`{ fixture, category, t_ms, ssim_rgb, bbox_delta_px, passed }`), dan PNG `ref | rust | diff` (`|ref - rust| * 4`) khusus fixture gagal.
-    *   `bench.rs`: CLI flag `--bench` (default `--fixtures fixtures/`), opsi `--no-cache`, `--category dialogue|typesetting`; warmup 20 iterasi, ukur median 100 iterasi single-thread release `1920×1080`.
+    *   `bench.rs`: CLI flag `--bench` (default `--fixtures fixtures/`), opsi `--no-cache`, `--category dialogue|typesetting|static` (grup `dialogue` mencakup 1080p/4K statis dan dinamis); warmup 20 iterasi, ukur median & p95 dari 100 iterasi single-thread release, dan anggap gagal bila salah satunya melewati target.
     *   `tests/abi_layout.rs`: membandingkan `size_of` & `offset_of!` tipe `ass_capi::types` terhadap output `bindgen-cli` atas `/usr/include/ass/ass_types.h`.
     *   `tests/dlopen_probe.c`: dikompilasi `gcc -ldl`, memanggil `dlopen("./target/release/libass.so.9", RTLD_NOW)`, `ass_library_init` → `ass_renderer_init` → `ass_render_frame`, lalu memeriksa `/proc/self/maps` bersih dari `freetype|harfbuzz|fribidi|fontconfig`.
     *   `fixtures/manifest.toml` (`[[fixture]] { name, file, category, width, height, timestamps_ms }`):
-        *   *`dialogue` (8):* `01_dialogue_latin.ass`, `02_pos_an1_9.ass`, `03_bord_shad_box3.ass`, `04_wrap_styles_0_3.ass`, `05_trailing_space_vs_h.ass`, `06_cjk_latin_fallback.ass`, `07_bidi_arabic_ot.ass`, `08_embedded_fonts_uu.ass`.
-        *   *`typesetting` (8):* `09_drawing_p1_spline.ass`, `10_transform_3d_org.ass`, `11_anim_t_move_fad.ass`, `12_blur_be_large_sigma.ass`, `13_clip_rect_vector.ass`, `14_karaoke_k_kf_rtl.ass`, `15_collisions_normal.ass`, `16_heavy_typeset_combo.ass`.
+        *   *`dialogue` (9):* `01_dialogue_latin.ass`, `02_pos_an1_9.ass`, `03_bord_shad_box3.ass`, `04_wrap_styles_0_3.ass`, `05_trailing_space_vs_h.ass`, `06_cjk_latin_fallback.ass`, `07_bidi_arabic_ot.ass`, `08_embedded_fonts_uu.ass`, `19_dialogue_dynamic.ass` (`\fad` + `\t(\c)` + `\kf`).
+        *   *`typesetting` (10):* `09_drawing_p1_spline.ass`, `10_transform_3d_org.ass`, `11_anim_t_move_fad.ass`, `12_blur_be_large_sigma.ass`, `13_clip_rect_vector.ass`, `14_karaoke_k_kf_rtl.ass`, `15_collisions_normal.ass`, `16_heavy_typeset_combo.ass`, `17_v11_p2_ko_kt.ass`, `18_v11_collisions_reverse.ass`.
         *   Font terbuka (`fixtures/fonts/`): `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`, `NotoSans-Italic.ttf`, `NotoSansCJKjp-Regular.otf`, `NotoSansArabic-Regular.ttf`, `LiberationSans-Regular.ttf`, beserta `OFL.txt`/`LICENSE`.
         *   Skrip pembuat media smoke test `fixtures/sample.mkv` (trek ASS + attachment font) & `fixtures/sample.mp4` (3s `1920×1080` testsrc via `ffmpeg -f lavfi`).
 
@@ -415,7 +415,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
     *   `cargo +nightly fuzz run --fuzz-dir crates/ass-core/fuzz fuzz_parse -- -max_total_time=300 -rss_limit_mb=512` (Fase 1 & Fase 3; 0 crash/OOM diamati dalam 300 detik).
 *   **Parity, Benchmark & E2E Smoke Tests:**
     *   `cargo run -p ass-diff-test --release -- --fixtures fixtures/ --out target/diff/` (exit 0; seluruh `dialogue` `bbox_delta_px <= 2` & `SSIM_RGB >= 0.96`; seluruh `typesetting` `SSIM_RGB >= 0.95`).
-    *   `cargo run -p ass-diff-test --release -- --bench` (memenuhi G6: dialog `<= 2 ms/frame`, heavy typesetting `<= 10 ms/frame`, static `< 0.1 ms/frame`).
+    *   `cargo run -p ass-diff-test --release -- --bench` (memenuhi G6 termasuk median+p95: dialog statis & dinamis `<= 2 ms/frame`, heavy typesetting `<= 10 ms/frame`, static `< 0.1 ms/frame`; target 4K `<= 4 ms` / `<= 40 ms`).
     *   `LD_PRELOAD=./target/release/libass.so.9 LD_DEBUG=libs mpv --vo=image --vo-image-outdir=target/mpv_frames --ao=null --frames=30 fixtures/sample.mkv 2>&1 | grep -q 'libass\.so\.9'` (exit 0 dan frame output berisi subtitle).
     *   `LD_PRELOAD=./target/release/libass.so.9 LD_DEBUG=libs ffmpeg -y -i fixtures/sample.mp4 -vf ass=fixtures/01_dialogue_latin.ass target/out.mp4 2>&1 | grep -q 'libass\.so\.9'` (exit 0).
 
