@@ -137,22 +137,23 @@ fn finalize_and_emit(
     let mut cropped = if cw == w && ch == h {
         alpha
     } else {
-        let Some(mut buf) = alloc_zero_vec(cw as usize * ch as usize) else {
+        let len = cw as usize * ch as usize;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(len).is_err() {
             return;
-        };
+        }
         let off_x = (cx0 - lx) as usize;
         let off_y = (cy0 - ly) as usize;
         for row in 0..ch as usize {
             let src = (off_y + row) * w as usize + off_x;
-            let dst = row * cw as usize;
-            buf[dst..dst + cw as usize].copy_from_slice(&alpha[src..src + cw as usize]);
+            buf.extend_from_slice(&alpha[src..src + cw as usize]);
         }
         buf
     };
     if ev.opacity < 0.9999 {
         let op = ev.opacity.clamp(0.0, 1.0);
         for a in &mut cropped {
-            *a = (*a as f32 * op).round().clamp(0.0, 255.0) as u8;
+            *a = (*a as f32 * op + 0.5) as u8;
         }
     }
     if cropped.iter().any(|&a| a > 0) {
@@ -343,15 +344,29 @@ fn rasterize_event(
             } else {
                 kx0 + (kx1 - kx0) * karaoke_prog
             };
-            sweep_items.push(SweepItem {
-                path: g_path.clone(),
-                primary: fill_color,
-                secondary: secondary_color,
-                split_x,
-                rtl: karaoke_rtl,
-                be: fill_be,
-                blur_q: fill_blur_q,
+            let key_matches = sweep_items.last().is_some_and(|it| {
+                it.primary == fill_color
+                    && it.secondary == secondary_color
+                    && it.split_x.to_bits() == split_x.to_bits()
+                    && it.rtl == karaoke_rtl
+                    && it.be == fill_be
+                    && it.blur_q == fill_blur_q
             });
+            if key_matches {
+                if let Some(last) = sweep_items.last_mut() {
+                    last.path.extend(g_path.elements().iter().copied());
+                }
+            } else {
+                sweep_items.push(SweepItem {
+                    path: g_path.clone(),
+                    primary: fill_color,
+                    secondary: secondary_color,
+                    split_x,
+                    rtl: karaoke_rtl,
+                    be: fill_be,
+                    blur_q: fill_blur_q,
+                });
+            }
         } else {
             fill_groups
                 .entry((fill_color, fill_be, fill_blur_q))
@@ -591,11 +606,16 @@ fn rasterize_event(
     let h = (y1 - y0) as u32;
     let tx = Transform::from_translate(-(x0 as f32), -(y0 as f32));
 
-    let Some(mut fill_all_mask) = alloc_mask(w, h) else {
-        return;
+    // `fill_all` coverage is only needed to subtract fills from outlines.
+    let mut fill_all_buf: Option<Vec<u8>> = if outline_groups.is_empty() {
+        None
+    } else {
+        let Some(mut fill_all_mask) = alloc_mask(w, h) else {
+            return;
+        };
+        fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
+        Some(fill_all_mask.take())
     };
-    fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
-    let fill_all_data = fill_all_mask.data();
 
     // Pre-rasterize & blur each unique outline group once so matching shadows can reuse the mask.
     let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
@@ -613,7 +633,7 @@ fn rasterize_event(
             continue;
         };
         m.fill_path(&stroked, FillRule::Winding, true, tx);
-        let mut buf = m.data().to_vec();
+        let mut buf = m.take();
         apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
         rendered_outlines.insert(*okey, buf);
     }
@@ -652,7 +672,7 @@ fn rasterize_event(
             } else {
                 m.fill_path(&path, FillRule::Winding, true, tx);
             }
-            let mut b = m.data().to_vec();
+            let mut b = m.take();
             apply_blur_pair(&mut b, w as usize, h as usize, be, blur_q as f64 / 64.0);
             owned_src = b;
             owned_src.as_slice()
@@ -689,8 +709,10 @@ fn rasterize_event(
         if (color & 0xFF) >= 0xFF {
             continue;
         }
-        for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
-            *oa = oa.saturating_sub(fa);
+        if let Some(fill_all_data) = fill_all_buf.as_deref() {
+            for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
+                *oa = oa.saturating_sub(fa);
+            }
         }
         if buf.iter().any(|&a| a > 0) {
             finalize_and_emit(
@@ -709,20 +731,34 @@ fn rasterize_event(
     }
 
     // 3. Emit Character fill layers (0) per color/blur group.
-    for ((color, be, blur_q), bez) in fill_groups {
-        if (color & 0xFF) >= 0xFF {
-            continue;
-        }
-        let Some(path) = kurbo_to_tiny_skia(&bez) else {
-            continue;
-        };
-        let Some(mut m) = alloc_mask(w, h) else {
-            continue;
-        };
-        m.fill_path(&path, FillRule::Winding, true, tx);
-        let mut buf = m.data().to_vec();
-        apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+    // If all geometry landed in one unblurred fill group, its coverage equals `fill_all`.
+    let reuse_fill_all = fill_all_buf.is_some()
+        && fill_groups.len() == 1
+        && sweep_items.is_empty()
+        && fill_groups
+            .keys()
+            .next()
+            .is_some_and(|(_, be, blur_q)| *be == 0 && *blur_q == 0);
+    if reuse_fill_all {
+        let ((color, _, _), _bez) = fill_groups.pop_first().unwrap();
+        let buf = fill_all_buf.take().unwrap();
         finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
+    } else {
+        for ((color, be, blur_q), bez) in fill_groups {
+            if (color & 0xFF) >= 0xFF {
+                continue;
+            }
+            let Some(path) = kurbo_to_tiny_skia(&bez) else {
+                continue;
+            };
+            let Some(mut m) = alloc_mask(w, h) else {
+                continue;
+            };
+            m.fill_path(&path, FillRule::Winding, true, tx);
+            let mut buf = m.take();
+            apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+            finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
+        }
     }
 
     // 4. Emit partially swept karaoke (\kf/\K) dual-color Character fills.
@@ -734,7 +770,7 @@ fn rasterize_event(
             continue;
         };
         m.fill_path(&path, FillRule::Winding, true, tx);
-        let mut base = m.data().to_vec();
+        let mut base = m.take();
         apply_blur_pair(
             &mut base,
             w as usize,
