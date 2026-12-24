@@ -111,7 +111,7 @@ impl Library {
         };
         let mut dirs = lib.cfg.extra_font_dirs.clone();
         if lib.cfg.scan_system_fonts {
-            dirs.extend(default_linux_font_dirs());
+            dirs.extend(default_system_font_dirs());
         }
         lib.scan_dirs(&dirs);
         lib
@@ -125,7 +125,7 @@ impl Library {
         }
         let mut scan = self.cfg.extra_font_dirs.clone();
         if self.cfg.scan_system_fonts {
-            scan.extend(default_linux_font_dirs());
+            scan.extend(default_system_font_dirs());
         }
         self.scan_dirs(&scan);
         self.font_generation = self.font_generation.wrapping_add(1);
@@ -344,10 +344,109 @@ impl Library {
     }
 
     fn scan_dirs(&mut self, dirs: &[PathBuf]) {
+        let cache_sig = if self.cfg.scan_system_fonts {
+            Some(compute_dir_signature(dirs))
+        } else {
+            None
+        };
+        if let Some(ref sig) = cache_sig
+            && self.try_load_font_index_cache(sig)
+        {
+            return;
+        }
         let mut visited_dirs = HashSet::new();
         for dir in dirs {
             self.scan_dir_recursive(dir, &mut visited_dirs);
         }
+        if let Some(ref sig) = cache_sig {
+            self.save_font_index_cache(sig);
+        }
+    }
+
+    fn try_load_font_index_cache(&mut self, expected_sig: &str) -> bool {
+        let Some(cache_path) = font_index_cache_path() else {
+            return false;
+        };
+        let Ok(content) = fs::read_to_string(&cache_path) else {
+            return false;
+        };
+        let mut lines = content.lines();
+        let Some(header) = lines.next() else {
+            return false;
+        };
+        if header != expected_sig {
+            return false;
+        }
+        let mut loaded = Vec::new();
+        for line in lines {
+            let mut parts = line.splitn(4, '\t');
+            let (Some(face_idx_s), Some(weight_s), Some(italic_s), Some(rest)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let Some((path_s, names_s)) = rest.split_once('\t') else {
+                return false;
+            };
+            let (Ok(face_index), Ok(weight)) = (face_idx_s.parse::<u32>(), weight_s.parse::<u16>())
+            else {
+                return false;
+            };
+            let italic = italic_s == "1";
+            let path = PathBuf::from(path_s);
+            let names_lower: Vec<String> = names_s
+                .split('|')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if names_lower.is_empty() {
+                continue;
+            }
+            let id = FontId((self.faces.len() + loaded.len()) as u32);
+            loaded.push(FontFace {
+                id,
+                path: Some(path),
+                face_index,
+                names_lower,
+                weight,
+                italic,
+                cmap_ranges: OnceLock::new(),
+            });
+        }
+        if loaded.is_empty() {
+            return false;
+        }
+        self.faces.extend(loaded);
+        true
+    }
+
+    fn save_font_index_cache(&self, sig: &str) {
+        let Some(cache_path) = font_index_cache_path() else {
+            return;
+        };
+        if let Some(parent) = cache_path.parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let mut out = String::from(sig);
+        out.push('\n');
+        for face in &self.faces {
+            let Some(path) = &face.path else { continue };
+            let Some(path_s) = path.to_str() else { continue };
+            if path_s.contains('\t') || path_s.contains('\n') {
+                continue;
+            }
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                face.face_index,
+                face.weight,
+                u8::from(face.italic),
+                path_s,
+                face.names_lower.join("|")
+            ));
+        }
+        let _ = fs::write(&cache_path, out);
     }
 
     fn scan_dir_recursive(&mut self, dir: &Path, visited: &mut HashSet<PathBuf>) {
@@ -482,18 +581,74 @@ fn ranges_contain(ranges: &[(u32, u32)], cp: u32) -> bool {
         .is_ok()
 }
 
-fn default_linux_font_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![
-        PathBuf::from("/usr/share/fonts"),
-        PathBuf::from("/usr/local/share/fonts"),
-    ];
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(xdg).join("fonts"));
-    } else if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
-        dirs.push(PathBuf::from(home).join(".fonts"));
+fn font_index_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("subass-rs/font_index_v1.tsv"));
     }
-    dirs
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".cache/subass-rs/font_index_v1.tsv"));
+    }
+    None
+}
+
+fn compute_dir_signature(dirs: &[PathBuf]) -> String {
+    let mut entries = Vec::new();
+    for dir in dirs {
+        let Ok(canon) = fs::canonicalize(dir) else {
+            continue;
+        };
+        let mtime = fs::metadata(&canon)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| format!("{}:{}", d.as_secs(), d.subsec_nanos()))
+            .unwrap_or_else(|| "0:0".to_string());
+        entries.push(format!("{}={}", canon.display(), mtime));
+    }
+    entries.sort();
+    entries.dedup();
+    format!("v1|{}", entries.join(";"))
+}
+
+fn default_system_font_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+        ];
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            dirs.push(PathBuf::from(xdg).join("fonts"));
+        } else if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
+            dirs.push(PathBuf::from(home).join(".fonts"));
+        }
+        dirs
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/Library/Fonts"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+        dirs
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        vec![PathBuf::from(windir).join("Fonts")]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
 }
 
 fn alias_candidates(lower_name: &str) -> &'static [&'static str] {

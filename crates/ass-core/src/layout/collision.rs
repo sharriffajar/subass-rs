@@ -16,21 +16,39 @@ pub struct CollisionBox {
 }
 
 /// Compute vertical offset `dy` for each event slot, locking positions at each event's `start_ms`.
-pub fn resolve_collisions(items: &[CollisionBox], total_slots: usize, frame_h: f32) -> Vec<f32> {
+/// When `reverse` is true (`Collisions: Reverse`), newer events take priority near the margin.
+pub fn resolve_collisions(
+    items: &[CollisionBox],
+    total_slots: usize,
+    frame_h: f32,
+    reverse: bool,
+) -> Vec<f32> {
     let mut shifts = vec![0.0f32; total_slots];
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| {
-        (
-            items[i].layer,
-            items[i].align_group,
-            items[i].start_ms,
-            items[i].out_slot,
-        )
-    });
+    if reverse {
+        order.sort_by_key(|&i| {
+            (
+                items[i].layer,
+                items[i].align_group,
+                std::cmp::Reverse(items[i].start_ms),
+                std::cmp::Reverse(items[i].out_slot),
+            )
+        });
+    } else {
+        order.sort_by_key(|&i| {
+            (
+                items[i].layer,
+                items[i].align_group,
+                items[i].start_ms,
+                items[i].out_slot,
+            )
+        });
+    }
 
     struct PlacedBox {
         layer: i32,
         align_group: u8,
+        start_ms: i64,
         end_ms: i64,
         x0: f32,
         y0: f32,
@@ -46,7 +64,7 @@ pub fn resolve_collisions(items: &[CollisionBox], total_slots: usize, frame_h: f
         let h = (y1 - y0).max(0.0);
         let shift_down = it.align_group == 2; // Top shifts down; Bottom and Middle shift up.
 
-        // Iterate until free of overlap with any earlier event active at `it.start_ms`.
+        // Iterate until free of overlap with any higher-priority event active during this slot.
         let mut guard = 0usize;
         while guard < placed.len() + 1 {
             guard += 1;
@@ -55,8 +73,13 @@ pub fn resolve_collisions(items: &[CollisionBox], total_slots: usize, frame_h: f
                 if pl.layer != it.layer || pl.align_group != it.align_group {
                     continue;
                 }
-                // Half-open active interval [start_ms, end_ms): earlier event overlaps it.start_ms.
-                if it.start_ms >= pl.end_ms {
+                // Half-open active interval [start_ms, end_ms).
+                let time_overlap = if reverse {
+                    it.start_ms < pl.end_ms && it.end_ms > pl.start_ms
+                } else {
+                    it.start_ms < pl.end_ms
+                };
+                if !time_overlap {
                     continue;
                 }
                 let x_overlap = it.x0 < pl.x1 && it.x1 > pl.x0;
@@ -92,6 +115,7 @@ pub fn resolve_collisions(items: &[CollisionBox], total_slots: usize, frame_h: f
         placed.push(PlacedBox {
             layer: it.layer,
             align_group: it.align_group,
+            start_ms: it.start_ms,
             end_ms: it.end_ms,
             x0: it.x0,
             y0,
@@ -158,10 +182,16 @@ mod tests {
                 margin_v: 20.0,
             },
         ];
-        let dy = resolve_collisions(&items, 4, 720.0);
+        let dy = resolve_collisions(&items, 4, 720.0, false);
         assert_eq!(dy[0], 0.0);
         assert_eq!(dy[1], -50.0);
         assert_eq!(dy[2], 0.0);
         assert_eq!(dy[3], 50.0);
+
+        let dy_rev = resolve_collisions(&items, 4, 720.0, true);
+        assert_eq!(dy_rev[0], -50.0);
+        assert_eq!(dy_rev[1], 0.0);
+        assert_eq!(dy_rev[2], 50.0);
+        assert_eq!(dy_rev[3], 0.0);
     }
 }

@@ -70,6 +70,13 @@ unsafe fn free_event_fields(e: &mut ASS_Event) {
 }
 
 unsafe fn track_to_parsed(track: &ASS_Track) -> ParsedTrack {
+    let ycbcr_matrix = match track.YCbCrMatrix {
+        3 => ass_core::parser::YCbCrMatrix::Tv601,
+        4 => ass_core::parser::YCbCrMatrix::Pc601,
+        5 => ass_core::parser::YCbCrMatrix::Tv709,
+        6 => ass_core::parser::YCbCrMatrix::Pc709,
+        _ => ass_core::parser::YCbCrMatrix::None,
+    };
     let info = ScriptInfo {
         play_res_x: track.PlayResX,
         play_res_y: track.PlayResY,
@@ -79,6 +86,7 @@ unsafe fn track_to_parsed(track: &ASS_Track) -> ParsedTrack {
         scaled_border_and_shadow: track.ScaledBorderAndShadow != 0,
         collisions_reverse: false,
         kerning: track.Kerning != 0,
+        ycbcr_matrix,
     };
     let mut styles = Vec::new();
     if !track.styles.is_null() && track.n_styles > 0 {
@@ -158,6 +166,13 @@ unsafe fn populate_track_from_parsed(track: &mut ASS_Track, parsed: ParsedTrack)
     track.WrapStyle = parsed.info.wrap_style;
     track.ScaledBorderAndShadow = i32::from(parsed.info.scaled_border_and_shadow);
     track.Kerning = i32::from(parsed.info.kerning);
+    track.YCbCrMatrix = match parsed.info.ycbcr_matrix {
+        ass_core::parser::YCbCrMatrix::None => 2,
+        ass_core::parser::YCbCrMatrix::Tv601 => 3,
+        ass_core::parser::YCbCrMatrix::Pc601 => 4,
+        ass_core::parser::YCbCrMatrix::Tv709 => 5,
+        ass_core::parser::YCbCrMatrix::Pc709 => 6,
+    };
     track.track_type = TRACK_TYPE_ASS;
     for st in parsed.styles {
         let sid = unsafe { ass_alloc_style(track) };

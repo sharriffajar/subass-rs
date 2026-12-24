@@ -68,6 +68,7 @@ pub enum OverrideTag {
         kind: KaraokeKind,
         duration_cs: i64,
     },
+    KaraokeStart(i64), // \kt (centiseconds)
     Clip {
         inverse: bool,
         shape: ClipShape,
@@ -84,7 +85,7 @@ pub enum OverrideTag {
 pub enum KaraokeKind {
     Hard,    // \k
     Sweep,   // \kf / \K
-    Outline, // \ko (falls back to Hard with warning in v1.0)
+    Outline, // \ko
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -469,12 +470,10 @@ fn parse_one_tag(s: &str, depth: u8) -> (Option<OverrideTag>, &str) {
             .ok()
             .filter(|v| (0..=3).contains(v))
             .map(OverrideTag::WrapStyle),
-        "p" => raw_arg.parse::<i32>().ok().map(|v| {
-            if v > 1 {
-                tracing::warn!(mode = v, "\\p2..4 drawing modes are not supported in v1.0");
-            }
-            OverrideTag::DrawingMode(v.max(0))
-        }),
+        "p" => raw_arg
+            .parse::<i32>()
+            .ok()
+            .map(|v| OverrideTag::DrawingMode(v.clamp(0, 16))),
         "pbo" => parse_f64(raw_arg).map(OverrideTag::BaselineOffset),
         "k" => raw_arg.parse::<i64>().ok().map(|cs| OverrideTag::Karaoke {
             kind: KaraokeKind::Hard,
@@ -484,17 +483,14 @@ fn parse_one_tag(s: &str, depth: u8) -> (Option<OverrideTag>, &str) {
             kind: KaraokeKind::Sweep,
             duration_cs: cs.max(0),
         }),
-        "ko" => {
-            tracing::warn!("\\ko falls back to \\k in v1.0");
-            raw_arg.parse::<i64>().ok().map(|cs| OverrideTag::Karaoke {
-                kind: KaraokeKind::Outline,
-                duration_cs: cs.max(0),
-            })
-        }
-        "kt" => {
-            tracing::warn!("\\kt ignored in v1.0");
-            None
-        }
+        "ko" => raw_arg.parse::<i64>().ok().map(|cs| OverrideTag::Karaoke {
+            kind: KaraokeKind::Outline,
+            duration_cs: cs.max(0),
+        }),
+        "kt" => raw_arg
+            .parse::<i64>()
+            .ok()
+            .map(|cs| OverrideTag::KaraokeStart(cs.max(0))),
         _ => None,
     };
 

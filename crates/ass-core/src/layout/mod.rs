@@ -461,11 +461,13 @@ struct StyledChar {
     karaoke_span_id: u32,
     karaoke_prog: f32,
     karaoke_is_sweep: bool,
+    karaoke_is_outline: bool,
 }
 
 struct RawDrawing {
     commands: String,
     style_idx: usize,
+    drawing_mode: i32,
 }
 
 struct EventLevelMeta {
@@ -565,7 +567,9 @@ pub fn layout_frame(
             });
         }
     }
-    let shifts = resolve_collisions(&col_items, built.len(), cfg.frame_h as f32);
+    // libass 0.17.1 treats `Collisions: Reverse` identically to `Normal` (older event stays anchored);
+    // keep `track.info.collisions_reverse` parsed and `resolve_collisions(..., reverse)` available for opt-in.
+    let shifts = resolve_collisions(&col_items, built.len(), cfg.frame_h as f32, false);
 
     let mut out = LayoutFrame::default();
     for (slot, mut b) in built.into_iter().enumerate() {
@@ -676,10 +680,12 @@ fn build_single_event(
     let mut raw_drawings: Vec<RawDrawing> = Vec::new();
     let mut cur_draw_buf = String::new();
     let mut cur_draw_style = 0usize;
+    let mut cur_draw_mode = 0i32;
     let mut k_cursor_ms = 0i64;
     let mut k_span_id = 0u32;
     let mut k_prog = 1.0f32;
     let mut k_is_sweep = false;
+    let mut k_is_outline = false;
 
     for seg in &segs {
         match seg {
@@ -687,36 +693,48 @@ fn build_single_event(
                 let prev_draw_mode = styles_tbl[cur_style_idx].drawing_mode;
                 let mut next = styles_tbl[cur_style_idx].clone();
                 for t in tags {
-                    if let OverrideTag::Karaoke { kind, duration_cs } = t {
-                        let d_ms = duration_cs.saturating_mul(10);
-                        k_span_id += 1;
-                        k_prog = eval_karaoke_progress(*kind, k_cursor_ms, d_ms, rel_ms);
-                        k_is_sweep = matches!(kind, KaraokeKind::Sweep);
-                        k_cursor_ms = k_cursor_ms.saturating_add(d_ms);
-                    } else {
-                        next.apply_tag_timed(
-                            t,
-                            &track.styles,
-                            base_style,
-                            rel_ms,
-                            dur_ms,
-                            1.0,
-                            &mut active_clip,
-                            fs_scale,
-                        );
+                    match t {
+                        OverrideTag::Karaoke { kind, duration_cs } => {
+                            let d_ms = duration_cs.saturating_mul(10);
+                            k_span_id += 1;
+                            k_prog = eval_karaoke_progress(*kind, k_cursor_ms, d_ms, rel_ms);
+                            k_is_sweep = matches!(kind, KaraokeKind::Sweep);
+                            k_is_outline = matches!(kind, KaraokeKind::Outline);
+                            k_cursor_ms = k_cursor_ms.saturating_add(d_ms);
+                        }
+                        OverrideTag::KaraokeStart(cs) => {
+                            k_cursor_ms = cs.saturating_mul(10);
+                        }
+                        _ => {
+                            next.apply_tag_timed(
+                                t,
+                                &track.styles,
+                                base_style,
+                                rel_ms,
+                                dur_ms,
+                                1.0,
+                                &mut active_clip,
+                                fs_scale,
+                            );
+                        }
                     }
                 }
-                if prev_draw_mode == 1 && next.drawing_mode != 1 && !cur_draw_buf.trim().is_empty()
+                if prev_draw_mode >= 1
+                    && next.drawing_mode != prev_draw_mode
+                    && !cur_draw_buf.trim().is_empty()
                 {
                     raw_drawings.push(RawDrawing {
                         commands: std::mem::take(&mut cur_draw_buf),
                         style_idx: cur_draw_style,
+                        drawing_mode: cur_draw_mode,
                     });
                 }
                 styles_tbl.push(next);
                 cur_style_idx = styles_tbl.len() - 1;
-                if styles_tbl[cur_style_idx].drawing_mode == 1 && prev_draw_mode != 1 {
+                let new_dm = styles_tbl[cur_style_idx].drawing_mode;
+                if new_dm >= 1 && new_dm != prev_draw_mode {
                     cur_draw_style = cur_style_idx;
+                    cur_draw_mode = new_dm;
                 }
             }
             TextSegment::HardBreak => {
@@ -736,6 +754,7 @@ fn build_single_event(
                         karaoke_span_id: k_span_id,
                         karaoke_prog: k_prog,
                         karaoke_is_sweep: k_is_sweep,
+                        karaoke_is_outline: k_is_outline,
                     });
                 }
             }
@@ -747,14 +766,16 @@ fn build_single_event(
                         karaoke_span_id: k_span_id,
                         karaoke_prog: k_prog,
                         karaoke_is_sweep: k_is_sweep,
+                        karaoke_is_outline: k_is_outline,
                     });
                 }
             }
             TextSegment::Text(s) => {
                 let dm = styles_tbl[cur_style_idx].drawing_mode;
-                if dm == 1 {
+                if dm >= 1 {
                     if cur_draw_buf.is_empty() {
                         cur_draw_style = cur_style_idx;
+                        cur_draw_mode = dm;
                     }
                     cur_draw_buf.push_str(s);
                     cur_draw_buf.push(' ');
@@ -767,6 +788,7 @@ fn build_single_event(
                             karaoke_span_id: k_span_id,
                             karaoke_prog: k_prog,
                             karaoke_is_sweep: k_is_sweep,
+                            karaoke_is_outline: k_is_outline,
                         });
                     }
                 }
@@ -777,6 +799,7 @@ fn build_single_event(
         raw_drawings.push(RawDrawing {
             commands: cur_draw_buf,
             style_idx: cur_draw_style,
+            drawing_mode: cur_draw_mode.max(1),
         });
     }
 
@@ -1002,7 +1025,8 @@ fn build_single_event(
                     .get(&g.karaoke_span_id)
                     .copied()
                     .unwrap_or((x_px, x_px + Fixed26_6(g.adv_26_6).to_f32()));
-                let k_prog = if g.karaoke_span_id == 0 {
+                let is_unlit_ko = g.karaoke_span_id != 0 && g.karaoke_is_outline && g.karaoke_prog < 1.0;
+                let k_prog = if g.karaoke_span_id == 0 || g.karaoke_is_outline {
                     1.0
                 } else if g.karaoke_is_sweep {
                     g.karaoke_prog
@@ -1023,10 +1047,14 @@ fn build_single_event(
                     faux_italic: g.faux_italic,
                     fill_color: ass_colour_to_rgba_u32(st.primary_colour),
                     secondary_color: ass_colour_to_rgba_u32(st.secondary_colour),
-                    outline_color: ass_colour_to_rgba_u32(st.outline_colour),
+                    outline_color: if is_unlit_ko {
+                        ass_colour_to_rgba_u32(st.outline_colour) | 0xFF
+                    } else {
+                        ass_colour_to_rgba_u32(st.outline_colour)
+                    },
                     shadow_color: ass_colour_to_rgba_u32(st.back_colour),
-                    bord_x_px: (st.bord_x * bsx) as f32,
-                    bord_y_px: (st.bord_y * bsy) as f32,
+                    bord_x_px: if is_unlit_ko { 0.0 } else { (st.bord_x * bsx) as f32 },
+                    bord_y_px: if is_unlit_ko { 0.0 } else { (st.bord_y * bsy) as f32 },
                     shad_x_px: (st.shad_x * bsx) as f32,
                     shad_y_px: (st.shad_y * bsy) as f32,
                     be: st.be,
@@ -1056,8 +1084,9 @@ fn build_single_event(
 
     for rd in raw_drawings {
         let st = &styles_tbl[rd.style_idx];
-        let sx = fs_scale.scale_x * (st.scale_x / 100.0);
-        let sy = fs_scale.scale_y * (st.scale_y / 100.0);
+        let div = (1u32 << (rd.drawing_mode.clamp(1, 16) - 1)) as f64;
+        let sx = fs_scale.scale_x * (st.scale_x / 100.0) / div;
+        let sy = fs_scale.scale_y * (st.scale_y / 100.0) / div;
         est_scale = est_scale.max(sx.abs()).max(sy.abs());
         let pbo_y = st.pbo * sy;
         let probe = parse_drawing_commands(&rd.commands, sx, sy, 0.0, 0.0);
@@ -1296,6 +1325,7 @@ fn shape_paragraph(
                     karaoke_span_id: rc.sc.karaoke_span_id,
                     karaoke_prog: rc.sc.karaoke_prog,
                     karaoke_is_sweep: rc.sc.karaoke_is_sweep,
+                    karaoke_is_outline: rc.sc.karaoke_is_outline,
                 });
             }
         }

@@ -125,3 +125,19 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1800]
+
+[[fixture]]
+name = "17_v11_p2_ko_kt"
+file = "17_v11_p2_ko_kt.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "18_v11_collisions_reverse"
+file = "18_v11_collisions_reverse.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]

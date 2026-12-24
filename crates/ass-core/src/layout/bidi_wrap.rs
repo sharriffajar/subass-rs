@@ -29,6 +29,7 @@ pub struct LogicalGlyph {
     pub karaoke_span_id: u32,
     pub karaoke_prog: f32,
     pub karaoke_is_sweep: bool,
+    pub karaoke_is_outline: bool,
 }
 
 /// Mark break opportunities on `glyphs` using spaces/tabs and ICU4X `LineBreak` classes.
@@ -296,6 +297,7 @@ mod tests {
             karaoke_span_id: 0,
             karaoke_prog: 1.0,
             karaoke_is_sweep: false,
+            karaoke_is_outline: false,
         }
     }
 

@@ -20,6 +20,30 @@ pub const READ_ORDER_RING_CAP: usize = 65_536;
 /// Exclusive upper bound for valid `ReadOrder` values.
 pub const READ_ORDER_MAX: i64 = 1_000_000_000;
 
+/// Color matrix metadata parsed from `[Script Info]` `YCbCr Matrix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum YCbCrMatrix {
+    #[default]
+    None,
+    Tv601,
+    Tv709,
+    Pc601,
+    Pc709,
+}
+
+impl YCbCrMatrix {
+    pub fn parse(val: &str) -> Self {
+        let lower = val.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "tv.601" => Self::Tv601,
+            "tv.709" => Self::Tv709,
+            "pc.601" => Self::Pc601,
+            "pc.709" => Self::Pc709,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Parsed `[Script Info]` header fields.
 #[derive(Debug, Clone)]
 pub struct ScriptInfo {
@@ -31,6 +55,7 @@ pub struct ScriptInfo {
     pub scaled_border_and_shadow: bool,
     pub collisions_reverse: bool,
     pub kerning: bool,
+    pub ycbcr_matrix: YCbCrMatrix,
 }
 
 impl Default for ScriptInfo {
@@ -44,6 +69,7 @@ impl Default for ScriptInfo {
             scaled_border_and_shadow: true,
             collisions_reverse: false,
             kerning: false,
+            ycbcr_matrix: YCbCrMatrix::None,
         }
     }
 }
@@ -182,15 +208,39 @@ enum Section {
     None,
     ScriptInfo,
     V4PlusStyles,
-    V4StylesIgnored,
+    V4Styles,
     Events,
     Fonts,
 }
 
-/// Parse a full ASS script from UTF-8 bytes (lossy fallback for invalid bytes).
+fn decode_script_text(input: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = input.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest);
+    }
+    if let Some(rest) = input.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return std::borrow::Cow::Owned(String::from_utf16_lossy(&units));
+    }
+    if let Some(rest) = input.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return std::borrow::Cow::Owned(String::from_utf16_lossy(&units));
+    }
+    String::from_utf8_lossy(input)
+}
+
+/// Parse a full ASS/SSA script (UTF-8, UTF-16LE/BE BOM, lossy fallback).
 pub fn parse_script(input: &[u8]) -> ParsedTrack {
-    let input = input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input);
-    let text = String::from_utf8_lossy(input);
+    let text = decode_script_text(input);
     let mut track = ParsedTrack::default();
     let mut section = Section::None;
     let mut style_format: Vec<String> = Vec::new();
@@ -253,10 +303,7 @@ pub fn parse_script(input: &[u8]) -> ParsedTrack {
                 section = match hdr.as_str() {
                     "script info" => Section::ScriptInfo,
                     "v4+ styles" => Section::V4PlusStyles,
-                    "v4 styles" => {
-                        tracing::warn!("legacy [V4 Styles] ignored in v1.0");
-                        Section::V4StylesIgnored
-                    }
+                    "v4 styles" => Section::V4Styles,
                     "events" => Section::Events,
                     "fonts" => Section::Fonts,
                     _ => Section::None,
@@ -271,7 +318,14 @@ pub fn parse_script(input: &[u8]) -> ParsedTrack {
                 if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
                     style_format = rest.split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
                 } else if let Some(rest) = strip_prefix_ci(trimmed, "style:") {
-                    track.styles.push(parse_style_line(rest, &style_format));
+                    track.styles.push(parse_style_line(rest, &style_format, false));
+                }
+            }
+            Section::V4Styles => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
+                    style_format = rest.split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+                } else if let Some(rest) = strip_prefix_ci(trimmed, "style:") {
+                    track.styles.push(parse_style_line(rest, &style_format, true));
                 }
             }
             Section::Events => {
@@ -303,7 +357,7 @@ pub fn parse_script(input: &[u8]) -> ParsedTrack {
                     cur_font_lines.push(trimmed);
                 }
             }
-            Section::None | Section::V4StylesIgnored => {}
+            Section::None => {}
         }
     }
 
@@ -370,12 +424,12 @@ fn parse_script_info_line(line: &str, info: &mut ScriptInfo) {
         }
         "collisions" => {
             info.collisions_reverse = val.eq_ignore_ascii_case("reverse");
-            if info.collisions_reverse {
-                tracing::warn!("Collisions: Reverse falls back to Normal in v1.0");
-            }
         }
         "kerning" => {
             info.kerning = val.eq_ignore_ascii_case("yes") || val == "1";
+        }
+        "ycbcr matrix" => {
+            info.ycbcr_matrix = YCbCrMatrix::parse(val);
         }
         _ => {}
     }
@@ -393,14 +447,24 @@ fn parse_ass_colour(s: &str, default: u32) -> u32 {
     u32::from_str_radix(hex, 16).unwrap_or(default)
 }
 
-fn parse_style_line(rest: &str, format: &[String]) -> StyleData {
+fn parse_style_line(rest: &str, format: &[String], legacy_v4: bool) -> StyleData {
     let mut style = StyleData::default();
-    let default_cols: [&str; 23] = [
+    let default_v4p_cols: [&str; 23] = [
         "name", "fontname", "fontsize", "primarycolour", "secondarycolour", "outlinecolour",
         "backcolour", "bold", "italic", "underline", "strikeout", "scalex", "scaley", "spacing",
         "angle", "borderstyle", "outline", "shadow", "alignment", "marginl", "marginr", "marginv",
         "encoding",
     ];
+    let default_v4_cols: [&str; 18] = [
+        "name", "fontname", "fontsize", "primarycolour", "secondarycolour", "tertiarycolour",
+        "backcolour", "bold", "italic", "borderstyle", "outline", "shadow", "alignment", "marginl",
+        "marginr", "marginv", "alphalevel", "encoding",
+    ];
+    let default_cols: &[&str] = if legacy_v4 {
+        &default_v4_cols
+    } else {
+        &default_v4p_cols
+    };
     let fields: Vec<&str> = rest.split(',').map(str::trim).collect();
     for (i, val) in fields.iter().enumerate() {
         let col = format
@@ -414,7 +478,9 @@ fn parse_style_line(rest: &str, format: &[String]) -> StyleData {
             "fontsize" => style.font_size = val.parse::<f64>().unwrap_or(style.font_size).clamp(0.0, 4096.0),
             "primarycolour" => style.primary_colour = parse_ass_colour(val, style.primary_colour),
             "secondarycolour" => style.secondary_colour = parse_ass_colour(val, style.secondary_colour),
-            "outlinecolour" => style.outline_colour = parse_ass_colour(val, style.outline_colour),
+            "outlinecolour" | "tertiarycolour" => {
+                style.outline_colour = parse_ass_colour(val, style.outline_colour);
+            }
             "backcolour" => style.back_colour = parse_ass_colour(val, style.back_colour),
             "bold" => style.bold = val.parse().unwrap_or(0),
             "italic" => style.italic = val.parse::<i32>().unwrap_or(0) != 0,
@@ -427,7 +493,14 @@ fn parse_style_line(rest: &str, format: &[String]) -> StyleData {
             "borderstyle" => style.border_style = val.parse().unwrap_or(1),
             "outline" => style.outline = val.parse::<f64>().unwrap_or(2.0).clamp(0.0, 256.0),
             "shadow" => style.shadow = val.parse::<f64>().unwrap_or(2.0).clamp(0.0, 256.0),
-            "alignment" => style.alignment = val.parse().unwrap_or(2),
+            "alignment" => {
+                let raw = val.parse().unwrap_or(2);
+                style.alignment = if legacy_v4 {
+                    tags::legacy_a_to_an(raw)
+                } else {
+                    raw
+                };
+            }
             "marginl" => style.margin_l = val.parse().unwrap_or(0),
             "marginr" => style.margin_r = val.parse().unwrap_or(0),
             "marginv" => style.margin_v = val.parse().unwrap_or(0),
@@ -638,6 +711,44 @@ mod tests {
                     let _ = parse_data(&buf, &[], &[]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn v11_ycbcr_utf16_and_legacy_v4_styles() {
+        assert_eq!(YCbCrMatrix::parse("TV.601"), YCbCrMatrix::Tv601);
+        assert_eq!(YCbCrMatrix::parse("tv.709"), YCbCrMatrix::Tv709);
+        assert_eq!(YCbCrMatrix::parse("PC.601"), YCbCrMatrix::Pc601);
+        assert_eq!(YCbCrMatrix::parse("pc.709"), YCbCrMatrix::Pc709);
+        assert_eq!(YCbCrMatrix::parse("None"), YCbCrMatrix::None);
+
+        let src = "[Script Info]\r\nPlayResX: 1280\r\nPlayResY: 720\r\nYCbCr Matrix: TV.709\r\nCollisions: Reverse\r\n[V4 Styles]\r\nStyle: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H0000FF00,&H80000000,0,0,1,2,1,6,10,10,20,0,1\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,{\\p2}m 0 0 l 200 0 200 100 0 100{\\p0}{\\kt50\\ko100}Hi\r\n";
+
+        let mut le = vec![0xFF, 0xFE];
+        for u in src.encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut be = vec![0xFE, 0xFF];
+        for u in src.encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+
+        for bytes in [&le[..], &be[..]] {
+            let track = parse_script(bytes);
+            assert_eq!(track.info.ycbcr_matrix, YCbCrMatrix::Tv709);
+            assert!(track.info.collisions_reverse);
+            assert_eq!(track.styles.len(), 1);
+            assert_eq!(track.styles[0].outline_colour, 0x0000_FF00);
+            assert_eq!(track.styles[0].alignment, 8); // legacy 6 -> numpad 8
+            assert_eq!(track.events.len(), 1);
+        }
+
+        let runs = parse_text_runs("{\\p4\\kt25\\ko80}m 0 0 l 100 100");
+        assert!(matches!(runs[0], TextSegment::Tags(_)));
+        if let TextSegment::Tags(ts) = &runs[0] {
+            assert!(ts.iter().any(|t| matches!(t, OverrideTag::DrawingMode(4))));
+            assert!(ts.iter().any(|t| matches!(t, OverrideTag::KaraokeStart(25))));
+            assert!(ts.iter().any(|t| matches!(t, OverrideTag::Karaoke { kind: KaraokeKind::Outline, duration_cs: 80 })));
         }
     }
 }
