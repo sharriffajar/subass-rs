@@ -23,8 +23,9 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Rect, Stroke, Transform};
 
+use crate::cache::{GlyphBitmapCache, GlyphBitmapKey, GlyphMask, OutlineCache};
 use crate::fonts::Library;
-use crate::layout::{LayoutFrame, PositionedEvent, VisualLineBox};
+use crate::layout::{LayoutFrame, PositionedEvent, PositionedGlyph, VisualLineBox};
 use crate::parser::EmbeddedFont;
 use crate::{ImageKind, RenderConfig, RenderedImage};
 
@@ -69,22 +70,23 @@ pub fn rasterize_frame(
     let mut images = Vec::new();
     for ev in &frame.events {
         if ev.opacity > 0.0 {
-            rasterize_single_event(lib, ev, embedded, cfg, None, &mut images);
+            rasterize_single_event(lib, ev, embedded, cfg, None, None, &mut images);
         }
     }
     images
 }
 
-/// Rasterize one laid-out event, optionally reading/populating `OutlineCache`.
+/// Rasterize one laid-out event, optionally reading/populating `OutlineCache` and `GlyphBitmapCache`.
 pub fn rasterize_single_event(
     lib: &Library,
     ev: &PositionedEvent,
     embedded: &[EmbeddedFont],
     cfg: &RenderConfig,
-    outline_cache: Option<&mut crate::cache::OutlineCache>,
+    outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: Option<&mut GlyphBitmapCache>,
     out: &mut Vec<RenderedImage>,
 ) {
-    rasterize_event(lib, ev, embedded, cfg, outline_cache, out);
+    rasterize_event(lib, ev, embedded, cfg, outline_cache, glyph_cache, out);
 }
 
 fn alloc_mask(w: u32, h: u32) -> Option<Mask> {
@@ -265,12 +267,638 @@ fn apply_blur_pair(buf: &mut [u8], w: usize, h: usize, be: i32, blur_sigma: f64)
     }
 }
 
+fn load_glyph_outline(
+    lib: &Library,
+    embedded: &[EmbeddedFont],
+    g: &PositionedGlyph,
+    mut outline_cache: Option<&mut OutlineCache>,
+) -> Option<BezPath> {
+    let faux_flags = (u8::from(g.faux_bold)) | (u8::from(g.faux_italic) << 1);
+    let okey = crate::cache::OutlineKey {
+        font_generation: lib.font_generation,
+        font_id: g.font_id,
+        glyph_id: g.glyph_id,
+        size_26_6: (g.size_px * 64.0).round() as i32,
+        scale_x_q: (g.scale_x * 64.0).round() as i32,
+        scale_y_q: (g.scale_y * 64.0).round() as i32,
+        faux_flags,
+    };
+    if let Some(cached) = outline_cache.as_deref_mut().and_then(|c| c.get(&okey)) {
+        return Some(cached.clone());
+    }
+    let (bytes, face_index) = lib.font_bytes_with_embedded(g.font_id, embedded)?;
+    let font = FontRef::from_index(&bytes, face_index).ok()?;
+    let outlines = font.outline_glyphs();
+    let mut local = BezPath::new();
+    if let Some(outline) = outlines.get(GlyphId::new(g.glyph_id as u32)) {
+        let mut pen = KurboPen(BezPath::new());
+        let settings = DrawSettings::unhinted(Size::new(g.size_px), LocationRef::default());
+        if outline.draw(settings, &mut pen).is_ok() {
+            // skrifa emits Y-up; flip Y-down first, then apply faux italic skew (-0.21) at y=0.
+            let mut xf = kurbo::Affine::new([
+                g.scale_x as f64,
+                0.0,
+                0.0,
+                -(g.scale_y as f64),
+                0.0,
+                0.0,
+            ]);
+            if g.faux_italic {
+                xf = kurbo::Affine::skew(-0.21, 0.0) * xf;
+            }
+            let mut p = pen.0;
+            p.apply_affine(xf);
+            local.extend(p);
+        }
+    }
+    if g.faux_bold
+        && !local.elements().is_empty()
+        && let Some(sk) = kurbo_to_tiny_skia(&local)
+    {
+        let stroke = Stroke {
+            width: (g.size_px * 0.05).max(0.5),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        if let Some(expanded) = sk.stroke(&stroke, 1.0) {
+            append_tiny_skia_to_kurbo(&expanded, &mut local);
+        }
+    }
+    if let Some(cache) = outline_cache {
+        let approx_bytes = local.elements().len() * 56 + 64;
+        cache.insert(okey, local.clone(), approx_bytes);
+    }
+    Some(local)
+}
+
+fn can_use_glyph_cache(ev: &PositionedEvent) -> bool {
+    ev.line_boxes.is_empty()
+        && ev.drawings.is_empty()
+        && !ev.glyphs.is_empty()
+        && ev.glyphs.iter().all(|g| {
+            g.frx == 0.0
+                && g.fry == 0.0
+                && g.frz == 0.0
+                && g.fax == 0.0
+                && g.fay == 0.0
+                && g.border_style == 1
+                && !g.underline
+                && !g.strike_out
+                && g.be == 0
+                && g.blur_x_px == 0.0
+                && g.blur_y_px == 0.0
+        })
+}
+
+fn split_subpx(v: f32) -> (i32, u8) {
+    let i = v.floor();
+    if !i.is_finite() {
+        return (0, 0);
+    }
+    let mut i = i as i32;
+    let f = v - i as f32;
+    let mut q = (f * 256.0).round() as i32;
+    if q >= 256 {
+        i += 1;
+        q = 0;
+    }
+    (i, q.clamp(0, 255) as u8)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn glyph_mask(
+    lib: &Library,
+    embedded: &[EmbeddedFont],
+    g: &PositionedGlyph,
+    qx: u8,
+    qy: u8,
+    is_outline: bool,
+    bord_x: f32,
+    bord_y: f32,
+    outline_cache: &mut Option<&mut OutlineCache>,
+    glyph_cache: &mut GlyphBitmapCache,
+) -> Option<GlyphMask> {
+    let faux_flags = (u8::from(g.faux_bold)) | (u8::from(g.faux_italic) << 1);
+    let bx_q = if is_outline {
+        (bord_x * 64.0).round() as i32
+    } else {
+        0
+    };
+    let by_q = if is_outline {
+        (bord_y * 64.0).round() as i32
+    } else {
+        0
+    };
+    let key = GlyphBitmapKey {
+        font_generation: lib.font_generation,
+        font_id: g.font_id,
+        glyph_id: g.glyph_id,
+        size_26_6: (g.size_px * 64.0).round() as i32,
+        scale_x_q: (g.scale_x * 64.0).round() as i32,
+        scale_y_q: (g.scale_y * 64.0).round() as i32,
+        faux_flags,
+        bord_x_q: bx_q,
+        bord_y_q: by_q,
+        subpx_x_q: qx,
+        subpx_y_q: qy,
+        is_outline,
+    };
+    if let Some(cached) = glyph_cache.get(&key) {
+        return Some(cached.clone());
+    }
+    let empty = || GlyphMask {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+        alpha: Vec::new(),
+    };
+    let mut path = load_glyph_outline(lib, embedded, g, outline_cache.as_deref_mut())?;
+    if path.elements().is_empty() {
+        let m = empty();
+        glyph_cache.insert(key, m.clone(), 32);
+        return Some(m);
+    }
+    let fx = qx as f64 / 256.0;
+    let fy = qy as f64 / 256.0;
+    if fx != 0.0 || fy != 0.0 {
+        path.apply_affine(kurbo::Affine::translate((fx, fy)));
+    }
+    let Some(tpath) = kurbo_to_tiny_skia(&path) else {
+        let m = empty();
+        glyph_cache.insert(key, m.clone(), 32);
+        return Some(m);
+    };
+    let render_path = if is_outline {
+        let bx = bx_q as f32 / 64.0;
+        let by = by_q as f32 / 64.0;
+        match stroke_path_anisotropic(&tpath, bx, by) {
+            Some(p) => p,
+            None => {
+                let m = empty();
+                glyph_cache.insert(key, m.clone(), 32);
+                return Some(m);
+            }
+        }
+    } else {
+        tpath
+    };
+    let b = render_path.bounds();
+    if !(b.left().is_finite()
+        && b.top().is_finite()
+        && b.right().is_finite()
+        && b.bottom().is_finite())
+    {
+        return None;
+    }
+    let lx = b.left().floor() as i32;
+    let ly = b.top().floor() as i32;
+    let rx = b.right().ceil() as i32;
+    let ry = b.bottom().ceil() as i32;
+    if rx <= lx || ry <= ly {
+        let m = empty();
+        glyph_cache.insert(key, m.clone(), 32);
+        return Some(m);
+    }
+    let w = (rx - lx) as u32;
+    let h = (ry - ly) as u32;
+    let mut mask = alloc_mask(w, h)?;
+    let tx = Transform::from_translate(-(lx as f32), -(ly as f32));
+    mask.fill_path(&render_path, FillRule::Winding, true, tx);
+    let gm = GlyphMask {
+        x: lx,
+        y: ly,
+        w,
+        h,
+        alpha: mask.take(),
+    };
+    let bytes = gm.alpha.len() + 32;
+    glyph_cache.insert(key, gm.clone(), bytes);
+    Some(gm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_glyph_mask(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    mask: &GlyphMask,
+    ix: i32,
+    iy: i32,
+) {
+    if mask.w == 0 || mask.h == 0 {
+        return;
+    }
+    let mw = mask.w as i32;
+    let mh = mask.h as i32;
+    let dx = ix + mask.x;
+    let dy = iy + mask.y;
+    let cx0 = dx.max(x0);
+    let cy0 = dy.max(y0);
+    let cx1 = (dx + mw).min(x0 + w as i32);
+    let cy1 = (dy + mh).min(y0 + h as i32);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let len = (cx1 - cx0) as usize;
+    let src_x = (cx0 - dx) as usize;
+    let dst_x = (cx0 - x0) as usize;
+    let mw_u = mask.w as usize;
+    for row in 0..(cy1 - cy0) as usize {
+        let sy = (cy0 - dy) as usize + row;
+        let dyi = (cy0 - y0) as usize + row;
+        let sstart = sy * mw_u + src_x;
+        let srow = &mask.alpha[sstart..sstart + len];
+        let dstart = dyi * w + dst_x;
+        let drow = &mut buf[dstart..dstart + len];
+        for (d, &s) in drow.iter_mut().zip(srow) {
+            if s > *d {
+                *d = s;
+            }
+        }
+    }
+}
+
+fn rasterize_event_glyph_cached(
+    lib: &Library,
+    ev: &PositionedEvent,
+    embedded: &[EmbeddedFont],
+    cfg: &RenderConfig,
+    mut outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: &mut GlyphBitmapCache,
+    out: &mut Vec<RenderedImage>,
+) -> bool {
+    struct CachedGlyph {
+        ix: i32,
+        iy: i32,
+        fill: GlyphMask,
+        outline: Option<GlyphMask>,
+        has_bord: bool,
+    }
+    let mut cached: Vec<CachedGlyph> = Vec::with_capacity(ev.glyphs.len());
+    for g in &ev.glyphs {
+        let (ix, qx) = split_subpx(g.x_px);
+        let (iy, qy) = split_subpx(g.y_px);
+        let Some(fill) = glyph_mask(
+            lib,
+            embedded,
+            g,
+            qx,
+            qy,
+            false,
+            0.0,
+            0.0,
+            &mut outline_cache,
+            glyph_cache,
+        ) else {
+            return false;
+        };
+        let has_bord = g.border_style == 1 && (g.bord_x_px > 0.0 || g.bord_y_px > 0.0);
+        let outline = if has_bord {
+            match glyph_mask(
+                lib,
+                embedded,
+                g,
+                qx,
+                qy,
+                true,
+                g.bord_x_px,
+                g.bord_y_px,
+                &mut outline_cache,
+                glyph_cache,
+            ) {
+                Some(m) => Some(m),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        cached.push(CachedGlyph {
+            ix,
+            iy,
+            fill,
+            outline,
+            has_bord,
+        });
+    }
+
+    type OutlineKey = (u32, i32, i32, i32, i32);
+    type ShadowKey = (u32, i32, i32, i32, i32, i32, i32);
+    type FillKey = (u32, i32, i32);
+    let mut fill_groups: BTreeMap<FillKey, Vec<usize>> = BTreeMap::new();
+    let mut outline_groups: BTreeMap<OutlineKey, Vec<usize>> = BTreeMap::new();
+    let mut shadow_groups: BTreeMap<ShadowKey, (Vec<usize>, bool)> = BTreeMap::new();
+    struct SweepGroup {
+        primary: u32,
+        secondary: u32,
+        split_x: f32,
+        rtl: bool,
+        glyphs: Vec<usize>,
+    }
+    let mut sweep_groups: Vec<SweepGroup> = Vec::new();
+    let mut fill_all_indices: Vec<usize> = Vec::new();
+    let mut max_bord_x = 0.0f32;
+    let mut max_bord_y = 0.0f32;
+    let mut max_shad_x = 0.0f32;
+    let mut max_shad_y = 0.0f32;
+
+    for (idx, g) in ev.glyphs.iter().enumerate() {
+        let d = &cached[idx];
+        let usable = d.fill.w > 0 || d.outline.as_ref().is_some_and(|m| m.w > 0);
+        if !usable {
+            continue;
+        }
+        fill_all_indices.push(idx);
+        if g.karaoke_prog <= 0.0 {
+            fill_groups
+                .entry((g.secondary_color, 0, 0))
+                .or_default()
+                .push(idx);
+        } else if g.karaoke_prog < 1.0 {
+            let split_x = if g.karaoke_rtl {
+                g.karaoke_x1 - (g.karaoke_x1 - g.karaoke_x0) * g.karaoke_prog
+            } else {
+                g.karaoke_x0 + (g.karaoke_x1 - g.karaoke_x0) * g.karaoke_prog
+            };
+            let key_matches = sweep_groups.last().is_some_and(|it| {
+                it.primary == g.fill_color
+                    && it.secondary == g.secondary_color
+                    && it.split_x.to_bits() == split_x.to_bits()
+                    && it.rtl == g.karaoke_rtl
+            });
+            if key_matches {
+                if let Some(last) = sweep_groups.last_mut() {
+                    last.glyphs.push(idx);
+                }
+            } else {
+                sweep_groups.push(SweepGroup {
+                    primary: g.fill_color,
+                    secondary: g.secondary_color,
+                    split_x,
+                    rtl: g.karaoke_rtl,
+                    glyphs: vec![idx],
+                });
+            }
+        } else {
+            fill_groups
+                .entry((g.fill_color, 0, 0))
+                .or_default()
+                .push(idx);
+        }
+        if d.has_bord {
+            max_bord_x = max_bord_x.max(g.bord_x_px);
+            max_bord_y = max_bord_y.max(g.bord_y_px);
+            let bx_q = (g.bord_x_px * 64.0).round() as i32;
+            let by_q = (g.bord_y_px * 64.0).round() as i32;
+            outline_groups
+                .entry((g.outline_color, bx_q, by_q, 0, 0))
+                .or_default()
+                .push(idx);
+        }
+        if g.border_style == 1
+            && (g.shad_x_px != 0.0 || g.shad_y_px != 0.0)
+            && (g.shadow_color & 0xFF) < 0xFF
+        {
+            max_shad_x = max_shad_x.max(g.shad_x_px.abs());
+            max_shad_y = max_shad_y.max(g.shad_y_px.abs());
+            let key = (
+                g.shadow_color,
+                (g.shad_x_px * 64.0).round() as i32,
+                (g.shad_y_px * 64.0).round() as i32,
+                (g.bord_x_px * 64.0).round() as i32,
+                (g.bord_y_px * 64.0).round() as i32,
+                0,
+                0,
+            );
+            shadow_groups
+                .entry(key)
+                .or_insert_with(|| (Vec::new(), d.has_bord))
+                .0
+                .push(idx);
+        }
+    }
+    if fill_all_indices.is_empty() {
+        return true;
+    }
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &i in &fill_all_indices {
+        let d = &cached[i];
+        if d.fill.w == 0 || d.fill.h == 0 {
+            continue;
+        }
+        let left = d.ix + d.fill.x;
+        let top = d.iy + d.fill.y;
+        let right = left + d.fill.w as i32;
+        let bottom = top + d.fill.h as i32;
+        min_x = min_x.min(left);
+        min_y = min_y.min(top);
+        max_x = max_x.max(right);
+        max_y = max_y.max(bottom);
+    }
+    if min_x == i32::MAX {
+        return true;
+    }
+    let blur_pad = 2i32;
+    let pad_x = max_bord_x.ceil() as i32 + max_shad_x.ceil() as i32 + blur_pad;
+    let pad_y = max_bord_y.ceil() as i32 + max_shad_y.ceil() as i32 + blur_pad;
+    let x0 = (min_x - pad_x).max(-blur_pad);
+    let y0 = (min_y - pad_y).max(-blur_pad);
+    let x1 = (max_x + pad_x).min(cfg.frame_w as i32 + blur_pad);
+    let y1 = (max_y + pad_y).min(cfg.frame_h as i32 + blur_pad);
+    if x1 <= x0 || y1 <= y0 {
+        return true;
+    }
+    let w = (x1 - x0) as u32;
+    let h = (y1 - y0) as u32;
+    let wu = w as usize;
+    let hu = h as usize;
+    let buf_len = wu * hu;
+
+    let mut fill_all_buf: Option<Vec<u8>> = if outline_groups.is_empty() {
+        None
+    } else {
+        let Some(mut buf) = alloc_zero_vec(buf_len) else {
+            return false;
+        };
+        for &i in &fill_all_indices {
+            let d = &cached[i];
+            composite_glyph_mask(&mut buf, wu, hu, x0, y0, &d.fill, d.ix, d.iy);
+        }
+        Some(buf)
+    };
+
+    let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
+    for (okey, idxs) in &outline_groups {
+        let Some(mut buf) = alloc_zero_vec(buf_len) else {
+            return false;
+        };
+        for &i in idxs {
+            let d = &cached[i];
+            if let Some(m) = &d.outline {
+                composite_glyph_mask(&mut buf, wu, hu, x0, y0, m, d.ix, d.iy);
+            }
+        }
+        rendered_outlines.insert(*okey, buf);
+    }
+
+    // 1. Shadow layers (2), reusing a single matching outline mask when possible.
+    for ((color, sx_q, sy_q, bx_q, by_q, _be, _blur_q), (idxs, has_bord)) in shadow_groups {
+        let sx = (sx_q as f32 / 64.0).round() as i32;
+        let sy = (sy_q as f32 / 64.0).round() as i32;
+        let reused = if has_bord {
+            rendered_outlines
+                .iter()
+                .find(|(k, _)| k.1 == bx_q && k.2 == by_q && k.3 == 0 && k.4 == 0)
+                .map(|(_, b)| b)
+        } else {
+            None
+        };
+        let owned_src: Vec<u8>;
+        let src_buf: &[u8] = if let Some(b) = reused
+            && outline_groups.len() == 1
+        {
+            b.as_slice()
+        } else {
+            let Some(mut b) = alloc_zero_vec(buf_len) else {
+                return false;
+            };
+            for &i in &idxs {
+                let d = &cached[i];
+                let m = if has_bord {
+                    d.outline.as_ref()
+                } else {
+                    Some(&d.fill)
+                };
+                if let Some(m) = m {
+                    composite_glyph_mask(&mut b, wu, hu, x0, y0, m, d.ix, d.iy);
+                }
+            }
+            owned_src = b;
+            owned_src.as_slice()
+        };
+        let Some(mut buf) = alloc_zero_vec(buf_len) else {
+            return false;
+        };
+        let hi = h as i32;
+        let wi = w as i32;
+        for row in 0..hi {
+            let sr = row - sy;
+            if sr < 0 || sr >= hi {
+                continue;
+            }
+            let src_row = sr as usize * wu;
+            let dst_row = row as usize * wu;
+            let (c_start, c_end) = (sx.max(0), (wi + sx).min(wi));
+            if c_end > c_start {
+                let len = (c_end - c_start) as usize;
+                let sc = (c_start - sx) as usize;
+                let dc = c_start as usize;
+                buf[dst_row + dc..dst_row + dc + len]
+                    .copy_from_slice(&src_buf[src_row + sc..src_row + sc + len]);
+            }
+        }
+        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Shadow, ev, cfg);
+    }
+
+    // 2. Outline layers (1) with fill coverage subtraction.
+    for (okey, mut buf) in rendered_outlines {
+        let color = okey.0;
+        if (color & 0xFF) >= 0xFF {
+            continue;
+        }
+        if let Some(fill_all_data) = fill_all_buf.as_deref() {
+            for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
+                *oa = oa.saturating_sub(fa);
+            }
+        }
+        if buf.iter().any(|&a| a > 0) {
+            finalize_and_emit(
+                out,
+                x0,
+                y0,
+                w,
+                h,
+                buf,
+                color,
+                ImageKind::Outline,
+                ev,
+                cfg,
+            );
+        }
+    }
+
+    // 3. Character fill layers (0).
+    let reuse_fill_all =
+        fill_all_buf.is_some() && fill_groups.len() == 1 && sweep_groups.is_empty();
+    if reuse_fill_all {
+        let ((color, _, _), _idxs) = fill_groups.pop_first().unwrap();
+        let buf = fill_all_buf.take().unwrap();
+        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
+    } else {
+        for ((color, _, _), idxs) in fill_groups {
+            if (color & 0xFF) >= 0xFF {
+                continue;
+            }
+            let Some(mut buf) = alloc_zero_vec(buf_len) else {
+                return false;
+            };
+            for &i in &idxs {
+                let d = &cached[i];
+                composite_glyph_mask(&mut buf, wu, hu, x0, y0, &d.fill, d.ix, d.iy);
+            }
+            finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
+        }
+    }
+
+    // 4. Partially swept karaoke (\kf/\K) dual-color Character fills.
+    for item in sweep_groups {
+        let Some(mut base) = alloc_zero_vec(buf_len) else {
+            return false;
+        };
+        for &i in &item.glyphs {
+            let d = &cached[i];
+            composite_glyph_mask(&mut base, wu, hu, x0, y0, &d.fill, d.ix, d.iy);
+        }
+        let Some(mut lit) = alloc_zero_vec(base.len()) else {
+            return false;
+        };
+        let Some(mut unlit) = alloc_zero_vec(base.len()) else {
+            return false;
+        };
+        for row in 0..hu {
+            for col in 0..wu {
+                let px = (x0 + col as i32) as f32;
+                let idx = row * wu + col;
+                let a = base[idx];
+                if a == 0 {
+                    continue;
+                }
+                let f = (item.split_x - px).clamp(0.0, 1.0);
+                let lit_frac = if item.rtl { 1.0 - f } else { f };
+                lit[idx] = (a as f32 * lit_frac).round() as u8;
+                unlit[idx] = a.saturating_sub(lit[idx]);
+            }
+        }
+        finalize_and_emit(out, x0, y0, w, h, unlit, item.secondary, ImageKind::Character, ev, cfg);
+        finalize_and_emit(out, x0, y0, w, h, lit, item.primary, ImageKind::Character, ev, cfg);
+    }
+    true
+}
+
 fn rasterize_event(
     lib: &Library,
     ev: &PositionedEvent,
     embedded: &[EmbeddedFont],
     cfg: &RenderConfig,
-    mut outline_cache: Option<&mut crate::cache::OutlineCache>,
+    mut outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: Option<&mut GlyphBitmapCache>,
     out: &mut Vec<RenderedImage>,
 ) {
     if !ev.line_boxes.is_empty() {
@@ -278,6 +906,23 @@ fn rasterize_event(
     }
     if ev.glyphs.is_empty() && ev.drawings.is_empty() {
         return;
+    }
+    if can_use_glyph_cache(ev)
+        && let Some(gcache) = glyph_cache
+    {
+        let before = out.len();
+        if rasterize_event_glyph_cached(
+            lib,
+            ev,
+            embedded,
+            cfg,
+            outline_cache.as_deref_mut(),
+            gcache,
+            out,
+        ) {
+            return;
+        }
+        out.truncate(before);
     }
 
     type OutlineKey = (u32, i32, i32, i32, i32);
@@ -408,70 +1053,10 @@ fn rasterize_event(
     };
 
     for g in &ev.glyphs {
-        let faux_flags = (u8::from(g.faux_bold)) | (u8::from(g.faux_italic) << 1);
-        let okey = crate::cache::OutlineKey {
-            font_generation: lib.font_generation,
-            font_id: g.font_id,
-            glyph_id: g.glyph_id,
-            size_26_6: (g.size_px * 64.0).round() as i32,
-            scale_x_q: (g.scale_x * 64.0).round() as i32,
-            scale_y_q: (g.scale_y * 64.0).round() as i32,
-            faux_flags,
-        };
-        let mut g_path = if let Some(cached) =
-            outline_cache.as_deref_mut().and_then(|c| c.get(&okey))
-        {
-            cached.clone()
-        } else {
-            let Some((bytes, face_index)) = lib.font_bytes_with_embedded(g.font_id, embedded)
-            else {
-                continue;
-            };
-            let Ok(font) = FontRef::from_index(&bytes, face_index) else {
-                continue;
-            };
-            let outlines = font.outline_glyphs();
-            let mut local = BezPath::new();
-            if let Some(outline) = outlines.get(GlyphId::new(g.glyph_id as u32)) {
-                let mut pen = KurboPen(BezPath::new());
-                let settings = DrawSettings::unhinted(Size::new(g.size_px), LocationRef::default());
-                if outline.draw(settings, &mut pen).is_ok() {
-                    // skrifa emits Y-up; flip Y-down first, then apply faux italic skew (-0.21) at y=0.
-                    let mut xf = kurbo::Affine::new([
-                        g.scale_x as f64,
-                        0.0,
-                        0.0,
-                        -(g.scale_y as f64),
-                        0.0,
-                        0.0,
-                    ]);
-                    if g.faux_italic {
-                        xf = kurbo::Affine::skew(-0.21, 0.0) * xf;
-                    }
-                    let mut p = pen.0;
-                    p.apply_affine(xf);
-                    local.extend(p);
-                }
-            }
-            if g.faux_bold
-                && !local.elements().is_empty()
-                && let Some(sk) = kurbo_to_tiny_skia(&local)
-            {
-                let stroke = Stroke {
-                    width: (g.size_px * 0.05).max(0.5),
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                if let Some(expanded) = sk.stroke(&stroke, 1.0) {
-                    append_tiny_skia_to_kurbo(&expanded, &mut local);
-                }
-            }
-            if let Some(cache) = outline_cache.as_deref_mut() {
-                let approx_bytes = local.elements().len() * 56 + 64;
-                cache.insert(okey, local.clone(), approx_bytes);
-            }
-            local
+        let Some(mut g_path) =
+            load_glyph_outline(lib, embedded, g, outline_cache.as_deref_mut())
+        else {
+            continue;
         };
         g_path.apply_affine(kurbo::Affine::translate((g.x_px as f64, g.y_px as f64)));
 

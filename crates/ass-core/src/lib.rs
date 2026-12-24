@@ -197,12 +197,14 @@ impl Renderer {
                     images.extend(cached.iter().cloned());
                 } else {
                     let mut single = Vec::new();
+                    let caches = &mut self.caches;
                     raster::rasterize_single_event(
                         lib,
                         ev,
                         &track.fonts,
                         &self.cfg,
-                        Some(&mut self.caches.outlines),
+                        Some(&mut caches.outlines),
+                        Some(&mut caches.glyphs),
                         &mut single,
                     );
                     let bytes: usize = single.iter().map(|i| i.alpha.len() + 64).sum();
@@ -379,6 +381,72 @@ mod tests {
             .collect()
     }
 
+    fn composite_layers(w: u32, h: u32, layers: &[RenderedImage]) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for layer in layers {
+            let sr = ((layer.color >> 24) & 0xFF) as f32;
+            let sg = ((layer.color >> 16) & 0xFF) as f32;
+            let sb = ((layer.color >> 8) & 0xFF) as f32;
+            let sa_base = (255 - (layer.color & 0xFF)) as f32 / 255.0;
+            if sa_base <= 0.0 {
+                continue;
+            }
+            for row in 0..layer.h {
+                let dy = layer.y + row as i32;
+                if dy < 0 || dy >= h as i32 {
+                    continue;
+                }
+                for col in 0..layer.w {
+                    let dx = layer.x + col as i32;
+                    if dx < 0 || dx >= w as i32 {
+                        continue;
+                    }
+                    let mask =
+                        layer.alpha[row as usize * layer.stride + col as usize] as f32 / 255.0;
+                    let sa = mask * sa_base;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let idx = (dy as u32 * w + dx as u32) as usize * 4;
+                    let da = out[idx + 3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.0 {
+                        for (c, sc) in [sr, sg, sb].into_iter().enumerate() {
+                            let dc = out[idx + c] as f32;
+                            out[idx + c] =
+                                ((sc * sa + dc * da * (1.0 - sa)) / out_a)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                        }
+                        out[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_composites_close(cached: &[u8], uncached: &[u8]) {
+        assert_eq!(cached.len(), uncached.len());
+        let mut max_diff = 0i32;
+        let mut sum_diff = 0u64;
+        let mut differing = 0u64;
+        for (&c, &u) in cached.iter().zip(uncached) {
+            let d = (c as i32 - u as i32).abs();
+            max_diff = max_diff.max(d);
+            sum_diff += d as u64;
+            if d > 0 {
+                differing += 1;
+            }
+        }
+        let mean_diff = sum_diff as f64 / cached.len() as f64;
+        assert!(
+            mean_diff < 0.05 && max_diff <= 128 && differing * 1000 <= cached.len() as u64,
+            "cached/uncached composites diverged: mean={mean_diff:.5} max={max_diff} differing={differing}/{}",
+            cached.len()
+        );
+    }
+
     #[test]
     fn animated_event_cache_matches_uncached_output() {
         let lib = Library::new(LibraryConfig {
@@ -417,5 +485,52 @@ mod tests {
         );
         assert_eq!(cached_early, uncached_early);
         assert_eq!(cached_late, uncached_late);
+    }
+
+    #[test]
+    fn glyph_cache_animated_dialogue_matches_uncached_pixels() {
+        let lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts"),
+            ],
+            ..Default::default()
+        });
+        let script = "[Script Info]\nPlayResX: 640\nPlayResY: 480\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(120,200)\\fad(500,500)\\t(0,2000,\\c&H00A0FF&)}Hello\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(300,300)\\kf100}Hi {\\kf100}there\n";
+        let track = parse_script(script.as_bytes());
+        let run = |cache: bool| -> (Vec<Vec<RenderedImage>>, usize) {
+            let mut renderer = Renderer::new(RenderConfig {
+                frame_w: 640,
+                frame_h: 480,
+                cache_enabled: cache,
+                ..Default::default()
+            });
+            let frames = [100i64, 700, 1400]
+                .into_iter()
+                .map(|t| {
+                    let (imgs, _) = renderer.render_frame(&lib, &track, t);
+                    imgs.to_vec()
+                })
+                .collect();
+            (frames, renderer.caches.glyphs.used_bytes())
+        };
+        let (uncached, uncached_glyph_bytes) = run(false);
+        let (cached, cached_glyph_bytes) = run(true);
+        assert_eq!(uncached_glyph_bytes, 0, "--no-cache must not populate caches");
+        assert!(cached_glyph_bytes > 0, "glyph cache must be populated");
+        assert!(!uncached[0].is_empty());
+        let uncached_px: Vec<Vec<u8>> = uncached
+            .iter()
+            .map(|f| composite_layers(640, 480, f))
+            .collect();
+        let cached_px: Vec<Vec<u8>> = cached
+            .iter()
+            .map(|f| composite_layers(640, 480, f))
+            .collect();
+        assert_ne!(uncached_px[0], uncached_px[1]);
+        assert_ne!(uncached_px[1], uncached_px[2]);
+        for (c, u) in cached_px.iter().zip(&uncached_px) {
+            assert_composites_close(c, u);
+        }
     }
 }

@@ -228,6 +228,39 @@ pub struct OutlineKey {
     pub faux_flags: u8,
 }
 
+/// Key for rasterized 2D glyph masks cached inside `GlyphBitmapCache`.
+///
+/// Integer translation is excluded (applied when compositing); the sub-pixel phase is quantized
+/// to 1/256 px so masks remain pixel-faithful while still reusable across positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlyphBitmapKey {
+    pub font_generation: u64,
+    pub font_id: FontId,
+    pub glyph_id: u16,
+    pub size_26_6: i32,
+    pub scale_x_q: i32,
+    pub scale_y_q: i32,
+    pub faux_flags: u8,
+    pub bord_x_q: i32,
+    pub bord_y_q: i32,
+    pub subpx_x_q: u8,
+    pub subpx_y_q: u8,
+    pub is_outline: bool,
+}
+
+/// Tight alpha mask for one glyph, positioned relative to its integer glyph origin.
+#[derive(Debug, Clone)]
+pub struct GlyphMask {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub alpha: Vec<u8>,
+}
+
+/// Key for 2D rasterized glyph masks (`\be`/`\blur` and 3D transforms bypass the cache).
+pub type GlyphBitmapCache = ByteLruCache<GlyphBitmapKey, GlyphMask>;
+
 /// Key for 2D rasterized glyph/event layer cache entries.
 pub type BitmapCache = ByteLruCache<u64, Vec<RenderedImage>>;
 pub type OutlineCache = ByteLruCache<OutlineKey, BezPath>;
@@ -237,16 +270,21 @@ pub struct RenderCaches {
     pub font_generation: u64,
     pub last_digest: Option<u64>,
     pub outlines: OutlineCache,
+    pub glyphs: GlyphBitmapCache,
     pub bitmaps: BitmapCache,
 }
 
 impl RenderCaches {
-    pub fn new(outline_limit: usize, bitmap_limit: usize) -> Self {
+    pub fn new(outline_limit: usize, glyph_limit: usize) -> Self {
+        // Split the glyph cache budget evenly between per-glyph bitmaps and whole-event layers.
+        let glyph_bitmap_limit = glyph_limit / 2;
+        let event_bitmap_limit = glyph_limit - glyph_bitmap_limit;
         Self {
             font_generation: 0,
             last_digest: None,
             outlines: ByteLruCache::new(outline_limit),
-            bitmaps: ByteLruCache::new(bitmap_limit),
+            glyphs: ByteLruCache::new(glyph_bitmap_limit),
+            bitmaps: ByteLruCache::new(event_bitmap_limit),
         }
     }
 
@@ -255,18 +293,23 @@ impl RenderCaches {
             self.font_generation = font_gen;
             self.last_digest = None;
             self.outlines.clear();
+            self.glyphs.clear();
             self.bitmaps.clear();
         }
     }
 
-    pub fn set_limits(&mut self, outline_limit: usize, bitmap_limit: usize) {
+    pub fn set_limits(&mut self, outline_limit: usize, glyph_limit: usize) {
+        let glyph_bitmap_limit = glyph_limit / 2;
+        let event_bitmap_limit = glyph_limit - glyph_bitmap_limit;
         self.outlines.set_limit(outline_limit);
-        self.bitmaps.set_limit(bitmap_limit);
+        self.glyphs.set_limit(glyph_bitmap_limit);
+        self.bitmaps.set_limit(event_bitmap_limit);
     }
 
     pub fn clear(&mut self) {
         self.last_digest = None;
         self.outlines.clear();
+        self.glyphs.clear();
         self.bitmaps.clear();
     }
 }
