@@ -1,0 +1,7 @@
+[[fixture]]
+name = "01_dialogue_latin"
+file = "01_dialogue_latin.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]

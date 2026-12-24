@@ -1,0 +1,9 @@
+/target
+*.png
+*.mp4
+*.mkv
+!fixtures/sample.mp4
+!fixtures/sample.mkv
+target/
+.DS_Store
+*.swp

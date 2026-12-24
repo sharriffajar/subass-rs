@@ -1,0 +1,481 @@
+//! Forgiving owned-data ASS parser (Fase 0 vertical slice: Script Info, V4+ Styles, Events).
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
+/// Maximum length of a single input line (1 MiB).
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum events retained in a track.
+pub const MAX_TRACK_EVENTS: usize = 100_000;
+/// FIFO ring size for streaming `ReadOrder` deduplication.
+pub const READ_ORDER_RING_CAP: usize = 65_536;
+/// Exclusive upper bound for valid `ReadOrder` values.
+pub const READ_ORDER_MAX: i64 = 1_000_000_000;
+
+/// Parsed `[Script Info]` header fields.
+#[derive(Debug, Clone)]
+pub struct ScriptInfo {
+    pub play_res_x: i32,
+    pub play_res_y: i32,
+    pub layout_res_x: i32,
+    pub layout_res_y: i32,
+    pub wrap_style: i32,
+    pub scaled_border_and_shadow: bool,
+    pub collisions_reverse: bool,
+}
+
+impl Default for ScriptInfo {
+    fn default() -> Self {
+        Self {
+            play_res_x: 0,
+            play_res_y: 0,
+            layout_res_x: 0,
+            layout_res_y: 0,
+            wrap_style: 0,
+            scaled_border_and_shadow: true,
+            collisions_reverse: false,
+        }
+    }
+}
+
+/// `[V4+ Styles]` definition. Colors are stored as ASS `0xAABBGGRR` (`0x00` opaque, `0xFF` transparent).
+#[derive(Debug, Clone)]
+pub struct StyleData {
+    pub name: String,
+    pub font_name: String,
+    pub font_size: f64,
+    pub primary_colour: u32,
+    pub secondary_colour: u32,
+    pub outline_colour: u32,
+    pub back_colour: u32,
+    pub bold: i32,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike_out: bool,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub spacing: f64,
+    pub angle: f64,
+    pub border_style: i32,
+    pub outline: f64,
+    pub shadow: f64,
+    pub alignment: i32,
+    pub margin_l: i32,
+    pub margin_r: i32,
+    pub margin_v: i32,
+    pub encoding: i32,
+}
+
+impl Default for StyleData {
+    fn default() -> Self {
+        Self {
+            name: "Default".to_string(),
+            font_name: "Arial".to_string(),
+            font_size: 20.0,
+            primary_colour: 0x00FF_FFFF,
+            secondary_colour: 0x0000_00FF,
+            outline_colour: 0x0000_0000,
+            back_colour: 0x8000_0000,
+            bold: 0,
+            italic: false,
+            underline: false,
+            strike_out: false,
+            scale_x: 100.0,
+            scale_y: 100.0,
+            spacing: 0.0,
+            angle: 0.0,
+            border_style: 1,
+            outline: 2.0,
+            shadow: 2.0,
+            alignment: 2,
+            margin_l: 10,
+            margin_r: 10,
+            margin_v: 10,
+            encoding: 1,
+        }
+    }
+}
+
+/// Owned `[Events]` record.
+#[derive(Debug, Clone)]
+pub struct EventData {
+    pub read_order: i64,
+    pub layer: i32,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+    pub style_idx: usize,
+    pub name: String,
+    pub margin_l: i32,
+    pub margin_r: i32,
+    pub margin_v: i32,
+    pub effect: String,
+    pub text: String,
+}
+
+/// Embedded font payload from `[Fonts]`.
+#[derive(Debug, Clone)]
+pub struct EmbeddedFont {
+    pub name: String,
+    pub data: Arc<[u8]>,
+}
+
+/// Rust-only streaming metadata stored behind `ASS_Track.parser_priv`.
+#[derive(Debug, Default)]
+pub struct TrackPriv {
+    pub check_readorder: bool,
+    pub seen_order_ring: VecDeque<i64>,
+    pub seen_order_set: HashSet<i64>,
+    pub fonts: Vec<EmbeddedFont>,
+    pub total_font_bytes: usize,
+}
+
+impl TrackPriv {
+    pub fn new() -> Self {
+        Self {
+            check_readorder: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn record_read_order(&mut self, read_order: i64) -> bool {
+        if !(0..READ_ORDER_MAX).contains(&read_order) {
+            return false;
+        }
+        if !self.check_readorder {
+            return true;
+        }
+        if self.seen_order_set.contains(&read_order) {
+            return false;
+        }
+        if self.seen_order_ring.len() >= READ_ORDER_RING_CAP
+            && let Some(evicted) = self.seen_order_ring.pop_front()
+        {
+            self.seen_order_set.remove(&evicted);
+        }
+        self.seen_order_ring.push_back(read_order);
+        self.seen_order_set.insert(read_order);
+        true
+    }
+}
+
+/// Complete parsed track snapshot used by `ass-core::Renderer` in Fase 0.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedTrack {
+    pub info: ScriptInfo,
+    pub styles: Vec<StyleData>,
+    pub events: Vec<EventData>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    ScriptInfo,
+    V4PlusStyles,
+    V4StylesIgnored,
+    Events,
+    FontsIgnored,
+}
+
+/// Parse a full ASS script from UTF-8 bytes (lossy fallback for invalid bytes).
+pub fn parse_script(input: &[u8]) -> ParsedTrack {
+    let input = input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input);
+    let text = String::from_utf8_lossy(input);
+    let mut track = ParsedTrack::default();
+    let mut section = Section::None;
+    let mut style_format: Vec<String> = Vec::new();
+    let mut event_format: Vec<String> = Vec::new();
+    let mut next_read_order = 0i64;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.len() > MAX_LINE_BYTES {
+            tracing::warn!(len = line.len(), "skipping ASS line exceeding 1 MiB");
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let hdr = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            section = match hdr.as_str() {
+                "script info" => Section::ScriptInfo,
+                "v4+ styles" => Section::V4PlusStyles,
+                "v4 styles" => {
+                    tracing::warn!("legacy [V4 Styles] ignored in v1.0");
+                    Section::V4StylesIgnored
+                }
+                "events" => Section::Events,
+                "fonts" => Section::FontsIgnored,
+                _ => Section::None,
+            };
+            continue;
+        }
+
+        match section {
+            Section::ScriptInfo => parse_script_info_line(trimmed, &mut track.info),
+            Section::V4PlusStyles => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
+                    style_format = rest.split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+                } else if let Some(rest) = strip_prefix_ci(trimmed, "style:") {
+                    track.styles.push(parse_style_line(rest, &style_format));
+                }
+            }
+            Section::Events => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
+                    event_format = rest.split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+                } else if let Some(rest) = strip_prefix_ci(trimmed, "dialogue:") {
+                    if track.events.len() >= MAX_TRACK_EVENTS {
+                        tracing::warn!("event limit reached; skipping remaining events");
+                        continue;
+                    }
+                    if let Some(ev) = parse_dialogue_line(rest, &event_format, &track.styles, next_read_order) {
+                        next_read_order += 1;
+                        track.events.push(ev);
+                    }
+                }
+            }
+            Section::None | Section::V4StylesIgnored | Section::FontsIgnored => {}
+        }
+    }
+
+    if track.styles.is_empty() {
+        track.styles.push(StyleData::default());
+    }
+    track
+}
+
+/// Convert ASS `0xAABBGGRR` into `ASS_Image.color` `0xRRGGBBAA` (inverted alpha preserved).
+pub fn ass_colour_to_rgba_u32(ass_aabbggrr: u32) -> u32 {
+    let a = (ass_aabbggrr >> 24) & 0xFF;
+    let b = (ass_aabbggrr >> 16) & 0xFF;
+    let g = (ass_aabbggrr >> 8) & 0xFF;
+    let r = ass_aabbggrr & 0xFF;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+/// Strip `{...}` override blocks for the Fase 0 plain-text vertical slice.
+pub fn strip_override_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_brace = false;
+    for ch in text.chars() {
+        match ch {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            _ if !in_brace => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if s.len() >= prefix_lower.len() && s[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower) {
+        Some(&s[prefix_lower.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_script_info_line(line: &str, info: &mut ScriptInfo) {
+    let Some((k, v)) = line.split_once(':') else {
+        return;
+    };
+    let key = k.trim().to_ascii_lowercase();
+    let val = v.trim();
+    match key.as_str() {
+        "playresx" => info.play_res_x = val.parse().unwrap_or(info.play_res_x),
+        "playresy" => info.play_res_y = val.parse().unwrap_or(info.play_res_y),
+        "layoutresx" => info.layout_res_x = val.parse().unwrap_or(info.layout_res_x),
+        "layoutresy" => info.layout_res_y = val.parse().unwrap_or(info.layout_res_y),
+        "wrapstyle" => info.wrap_style = val.parse().unwrap_or(info.wrap_style),
+        "scaledborderandshadow" => {
+            info.scaled_border_and_shadow = !val.eq_ignore_ascii_case("no") && val != "0";
+        }
+        "collisions" => {
+            info.collisions_reverse = val.eq_ignore_ascii_case("reverse");
+            if info.collisions_reverse {
+                tracing::warn!("Collisions: Reverse falls back to Normal in v1.0");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_ass_colour(s: &str, default: u32) -> u32 {
+    let cleaned = s.trim().trim_end_matches('&');
+    let hex = if let Some(h) = strip_prefix_ci(cleaned, "&h") {
+        h
+    } else if let Some(h) = cleaned.strip_prefix("0x") {
+        h
+    } else {
+        return s.trim().parse::<u32>().unwrap_or(default);
+    };
+    u32::from_str_radix(hex, 16).unwrap_or(default)
+}
+
+fn parse_style_line(rest: &str, format: &[String]) -> StyleData {
+    let mut style = StyleData::default();
+    let default_cols: [&str; 23] = [
+        "name", "fontname", "fontsize", "primarycolour", "secondarycolour", "outlinecolour",
+        "backcolour", "bold", "italic", "underline", "strikeout", "scalex", "scaley", "spacing",
+        "angle", "borderstyle", "outline", "shadow", "alignment", "marginl", "marginr", "marginv",
+        "encoding",
+    ];
+    let fields: Vec<&str> = rest.split(',').map(str::trim).collect();
+    for (i, val) in fields.iter().enumerate() {
+        let col = format
+            .get(i)
+            .map(String::as_str)
+            .or_else(|| default_cols.get(i).copied());
+        let Some(col) = col else { continue };
+        match col {
+            "name" => style.name = (*val).to_string(),
+            "fontname" => style.font_name = (*val).to_string(),
+            "fontsize" => style.font_size = val.parse::<f64>().unwrap_or(style.font_size).clamp(0.0, 4096.0),
+            "primarycolour" => style.primary_colour = parse_ass_colour(val, style.primary_colour),
+            "secondarycolour" => style.secondary_colour = parse_ass_colour(val, style.secondary_colour),
+            "outlinecolour" => style.outline_colour = parse_ass_colour(val, style.outline_colour),
+            "backcolour" => style.back_colour = parse_ass_colour(val, style.back_colour),
+            "bold" => style.bold = val.parse().unwrap_or(0),
+            "italic" => style.italic = val.parse::<i32>().unwrap_or(0) != 0,
+            "underline" => style.underline = val.parse::<i32>().unwrap_or(0) != 0,
+            "strikeout" => style.strike_out = val.parse::<i32>().unwrap_or(0) != 0,
+            "scalex" => style.scale_x = val.parse::<f64>().unwrap_or(100.0).clamp(0.0, 2000.0),
+            "scaley" => style.scale_y = val.parse::<f64>().unwrap_or(100.0).clamp(0.0, 2000.0),
+            "spacing" => style.spacing = val.parse().unwrap_or(0.0),
+            "angle" => style.angle = val.parse().unwrap_or(0.0),
+            "borderstyle" => style.border_style = val.parse().unwrap_or(1),
+            "outline" => style.outline = val.parse::<f64>().unwrap_or(2.0).clamp(0.0, 256.0),
+            "shadow" => style.shadow = val.parse::<f64>().unwrap_or(2.0).clamp(0.0, 256.0),
+            "alignment" => style.alignment = val.parse().unwrap_or(2),
+            "marginl" => style.margin_l = val.parse().unwrap_or(0),
+            "marginr" => style.margin_r = val.parse().unwrap_or(0),
+            "marginv" => style.margin_v = val.parse().unwrap_or(0),
+            "encoding" => style.encoding = val.parse().unwrap_or(1),
+            _ => {}
+        }
+    }
+    style
+}
+
+fn parse_timestamp_ms(s: &str) -> Option<i64> {
+    let mut parts = s.trim().split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let sec_part = parts.next()?;
+    let (sec_s, frac_s) = sec_part.split_once('.').unwrap_or((sec_part, "0"));
+    let sec: i64 = sec_s.parse().ok()?;
+    let cs: i64 = match frac_s.len() {
+        0 => 0,
+        1 => frac_s.parse::<i64>().ok()? * 10,
+        _ => frac_s[..2].parse::<i64>().ok()?,
+    };
+    Some((((h * 60 + m) * 60 + sec) * 1000) + cs * 10)
+}
+
+fn parse_dialogue_line(
+    rest: &str,
+    format: &[String],
+    styles: &[StyleData],
+    read_order: i64,
+) -> Option<EventData> {
+    let default_cols: [&str; 10] = [
+        "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
+    ];
+    let n_cols = if format.is_empty() {
+        default_cols.len()
+    } else {
+        format.len()
+    };
+    let fields: Vec<&str> = rest.splitn(n_cols, ',').collect();
+    if fields.len() < n_cols {
+        return None;
+    }
+
+    let mut layer = 0;
+    let mut start_ms = 0;
+    let mut end_ms = 0;
+    let mut style_name = "Default";
+    let mut name = String::new();
+    let mut margin_l = 0;
+    let mut margin_r = 0;
+    let mut margin_v = 0;
+    let mut effect = String::new();
+    let mut text = String::new();
+
+    for (i, val) in fields.iter().enumerate() {
+        let col = format
+            .get(i)
+            .map(String::as_str)
+            .or_else(|| default_cols.get(i).copied())?;
+        let t = val.trim();
+        match col {
+            "layer" => layer = t.parse().unwrap_or(0),
+            "start" => start_ms = parse_timestamp_ms(t)?,
+            "end" => end_ms = parse_timestamp_ms(t)?,
+            "style" => style_name = t,
+            "name" => name = t.to_string(),
+            "marginl" => margin_l = t.parse().unwrap_or(0),
+            "marginr" => margin_r = t.parse().unwrap_or(0),
+            "marginv" => margin_v = t.parse().unwrap_or(0),
+            "effect" => effect = t.to_string(),
+            "text" => text = (*val).trim_start().to_string(),
+            _ => {}
+        }
+    }
+
+    let duration_ms = end_ms - start_ms;
+    if duration_ms <= 0 {
+        return None;
+    }
+    let style_idx = styles
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(style_name))
+        .unwrap_or(0);
+
+    Some(EventData {
+        read_order,
+        layer,
+        start_ms,
+        duration_ms,
+        style_idx,
+        name,
+        margin_l,
+        margin_r,
+        margin_v,
+        effect,
+        text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_order_bounds_and_dedup() {
+        let mut priv_state = TrackPriv::new();
+        assert!(!priv_state.record_read_order(-1));
+        assert!(!priv_state.record_read_order(READ_ORDER_MAX));
+        assert!(priv_state.record_read_order(0));
+        assert!(!priv_state.record_read_order(0));
+        assert!(priv_state.record_read_order(1));
+    }
+
+    #[test]
+    fn colour_conversion_preserves_inverted_alpha() {
+        assert_eq!(ass_colour_to_rgba_u32(0x0011_2233), 0x3322_1100);
+        assert_eq!(ass_colour_to_rgba_u32(0x80FF_0000), 0x0000_FF80);
+    }
+
+    #[test]
+    fn parses_fase0_fixture() {
+        let ass = b"\xEF\xBB\xBF[Script Info]\r\nPlayResX: 1280\r\nPlayResY: 720\r\n[V4+ Styles]\r\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Hello!\r\n";
+        let track = parse_script(ass);
+        assert_eq!(track.info.play_res_x, 1280);
+        assert_eq!(track.styles.len(), 1);
+        assert_eq!(track.events.len(), 1);
+        assert_eq!(track.events[0].duration_ms, 5000);
+    }
+}

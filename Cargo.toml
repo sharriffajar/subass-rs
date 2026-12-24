@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ass-core",
+    "crates/ass-capi",
+    "crates/ass-diff-test",
+]
+exclude = [
+    "crates/ass-core/fuzz",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+read-fonts = "0.47.0"
+skrifa = "0.50.0"
+harfrust = "0.16.2"
+kurbo = "0.13.0"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+unicode-bidi = "0.3.18"
+icu_properties = { version = "2.4.0", features = ["compiled_data"] }
+tracing = "0.1"
+libc = "0.2"
+png = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+pkg-config = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
