@@ -3,7 +3,7 @@
 Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in `libass.so.9` ABI compatibility for `mpv` and FFmpeg.
 
 *   **Design Doc:** [docs/designs/ass_pure_rust_renderer.md](docs/designs/ass_pure_rust_renderer.md)
-*   **Status:** Fase 0 (workspace skeleton, ABI audit, visual diff harness, and initial vertical slice).
+*   **Status:** Fase 0–3 implemented (v1.1–v1.2 compatibility, 18 fixtures; visual parity verification requires dev-only `libass`).
 *   **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
 ## Workspace Crates
@@ -14,7 +14,7 @@ Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in 
 | `crates/ass-capi` | `cdylib` + `rlib` exporting the `libass.so.9` C ABI subset (`unsafe` isolated here). |
 | `crates/ass-diff-test` | Dev-only CLI comparing `ass-core` output against system `libass` C (`SSIM_RGB`, `bbox_delta_px`, ABI layout checks, `dlopen` probe). |
 
-## Fase 0 Quick Start
+## Quick Start
 
 ```bash
 cargo build --workspace --exclude ass-diff-test --release

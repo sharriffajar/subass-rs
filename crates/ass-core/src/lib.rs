@@ -234,6 +234,8 @@ fn hash_positioned_event(
     ev.org_x.to_bits().hash(&mut h);
     ev.org_y.to_bits().hash(&mut h);
     ev.z_cam.to_bits().hash(&mut h);
+    ev.near_plane.to_bits().hash(&mut h);
+    ev.est_scale.to_bits().hash(&mut h);
     ev.glyphs.len().hash(&mut h);
     for g in &ev.glyphs {
         g.font_id.hash(&mut h);
@@ -241,18 +243,36 @@ fn hash_positioned_event(
         g.x_px.to_bits().hash(&mut h);
         g.y_px.to_bits().hash(&mut h);
         g.size_px.to_bits().hash(&mut h);
+        g.scale_x.to_bits().hash(&mut h);
+        g.scale_y.to_bits().hash(&mut h);
+        g.faux_bold.hash(&mut h);
+        g.faux_italic.hash(&mut h);
         g.fill_color.hash(&mut h);
         g.secondary_color.hash(&mut h);
         g.outline_color.hash(&mut h);
         g.shadow_color.hash(&mut h);
         g.bord_x_px.to_bits().hash(&mut h);
         g.bord_y_px.to_bits().hash(&mut h);
+        g.shad_x_px.to_bits().hash(&mut h);
+        g.shad_y_px.to_bits().hash(&mut h);
+        g.be.hash(&mut h);
         g.blur_x_px.to_bits().hash(&mut h);
-        g.karaoke_prog.to_bits().hash(&mut h);
+        g.blur_y_px.to_bits().hash(&mut h);
         g.frx.to_bits().hash(&mut h);
         g.fry.to_bits().hash(&mut h);
         g.frz.to_bits().hash(&mut h);
         g.fax.to_bits().hash(&mut h);
+        g.fay.to_bits().hash(&mut h);
+        g.border_style.hash(&mut h);
+        g.underline.hash(&mut h);
+        g.strike_out.hash(&mut h);
+        g.adv_px.to_bits().hash(&mut h);
+        g.asc_px.to_bits().hash(&mut h);
+        g.desc_px.to_bits().hash(&mut h);
+        g.karaoke_prog.to_bits().hash(&mut h);
+        g.karaoke_rtl.hash(&mut h);
+        g.karaoke_x0.to_bits().hash(&mut h);
+        g.karaoke_x1.to_bits().hash(&mut h);
     }
     ev.drawings.len().hash(&mut h);
     for d in &ev.drawings {
@@ -263,7 +283,20 @@ fn hash_positioned_event(
         d.scale_y.to_bits().hash(&mut h);
         d.fill_color.hash(&mut h);
         d.outline_color.hash(&mut h);
+        d.shadow_color.hash(&mut h);
+        d.bord_x_px.to_bits().hash(&mut h);
+        d.bord_y_px.to_bits().hash(&mut h);
+        d.shad_x_px.to_bits().hash(&mut h);
+        d.shad_y_px.to_bits().hash(&mut h);
+        d.be.hash(&mut h);
         d.blur_x_px.to_bits().hash(&mut h);
+        d.blur_y_px.to_bits().hash(&mut h);
+        d.frx.to_bits().hash(&mut h);
+        d.fry.to_bits().hash(&mut h);
+        d.frz.to_bits().hash(&mut h);
+        d.fax.to_bits().hash(&mut h);
+        d.fay.to_bits().hash(&mut h);
+        d.border_style.hash(&mut h);
     }
     ev.line_boxes.len().hash(&mut h);
     for lb in &ev.line_boxes {
@@ -271,7 +304,15 @@ fn hash_positioned_event(
         lb.y_top.to_bits().hash(&mut h);
         lb.width.to_bits().hash(&mut h);
         lb.height.to_bits().hash(&mut h);
+        lb.pad_x.to_bits().hash(&mut h);
+        lb.pad_y.to_bits().hash(&mut h);
         lb.box_color.hash(&mut h);
+        lb.shadow_color.hash(&mut h);
+        lb.shad_x_px.to_bits().hash(&mut h);
+        lb.shad_y_px.to_bits().hash(&mut h);
+        lb.be.hash(&mut h);
+        lb.blur_x_px.to_bits().hash(&mut h);
+        lb.blur_y_px.to_bits().hash(&mut h);
     }
     if let Some(clip) = &ev.clip {
         match clip {
@@ -293,14 +334,88 @@ fn hash_positioned_event(
                 inverse,
                 scale,
                 commands,
-                ..
+                scale_x,
+                scale_y,
             } => {
                 2u8.hash(&mut h);
                 inverse.hash(&mut h);
                 scale.hash(&mut h);
                 commands.hash(&mut h);
+                scale_x.to_bits().hash(&mut h);
+                scale_y.to_bits().hash(&mut h);
             }
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_script;
+
+    type ImageSnapshot = (i32, i32, u32, u32, usize, u32, i32, Vec<u8>);
+
+    fn snapshot(
+        renderer: &mut Renderer,
+        lib: &Library,
+        track: &ParsedTrack,
+        t: i64,
+    ) -> Vec<ImageSnapshot> {
+        let (imgs, _) = renderer.render_frame(lib, track, t);
+        imgs.iter()
+            .map(|i| {
+                (
+                    i.x,
+                    i.y,
+                    i.w,
+                    i.h,
+                    i.stride,
+                    i.color,
+                    i.kind as i32,
+                    i.alpha.clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn animated_event_cache_matches_uncached_output() {
+        let lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts"),
+            ],
+            ..Default::default()
+        });
+        let script = "[Script Info]\nPlayResX: 640\nPlayResY: 480\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(120,200)\\be0\\t(0,1000,\\be8)}I\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(240,200)\\fscy100\\t(0,1000,\\fscy300)}I\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(360,200)\\shad0\\bord2\\t(0,1000,\\shad20)}I\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(480,320)\\shad0\\bord2\\t(0,1000,\\shad20\\fay0.6)}I\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(40,300)\\shad0\\bord2\\p1}m 0 0 l 60 0 60 60 0 60{\\p0}\n";
+        let track = parse_script(script.as_bytes());
+
+        let run = |cache: bool| {
+            let cfg = RenderConfig {
+                frame_w: 640,
+                frame_h: 480,
+                cache_enabled: cache,
+                ..Default::default()
+            };
+            let mut renderer = Renderer::new(cfg);
+            (
+                snapshot(&mut renderer, &lib, &track, 10),
+                snapshot(&mut renderer, &lib, &track, 900),
+            )
+        };
+
+        let (uncached_early, uncached_late) = run(false);
+        let (cached_early, cached_late) = run(true);
+        assert!(
+            !uncached_early.is_empty(),
+            "fixture must render at least one layer"
+        );
+        assert_ne!(
+            uncached_early, uncached_late,
+            "animation must change the frame"
+        );
+        assert_eq!(cached_early, uncached_early);
+        assert_eq!(cached_late, uncached_late);
+    }
 }

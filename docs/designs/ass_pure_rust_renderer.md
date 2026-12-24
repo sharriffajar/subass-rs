@@ -22,7 +22,7 @@ Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini mengguna
 
 *   **G1 — Nol Dependensi Library Teks/Grafis C:** Artefak rilis `libass.so.9` (di-stage dari `libass_capi.so`) tidak menautkan maupun memanggil `dlopen` terhadap `libfreetype`, `libharfbuzz`, `libfribidi`, atau `libfontconfig`. Diverifikasi melalui `readelf -d`, `nm` (dinamis + statis termasuk prefiks `FT_`, `hb_`, `Fc`, `fribidi_`), dan probe C `dlopen` mandiri yang memeriksa `/proc/self/maps`.
 *   **G2 — Kompatibilitas ABI Subset `libass.so.9` untuk `mpv` & FFmpeg:** `ass-capi` mengekspos simbol dan layout `#[repr(C)]` ber-field publik (non-opaque) `ASS_Track`, `ASS_Style`, `ASS_Event`, dan `ASS_Image` sesuai header hulu `libass/ass_types.h`, termasuk stream Matroska (`ass_process_codec_private`, `ass_process_chunk`), diverifikasi terhadap daftar impor simbol aktual (`nm -D -u`) binary `mpv`/`ffmpeg` target pada Linux `x86_64`.
-*   **G3 — Paritas Visual Terukur pada Suite 16 Fixture Deterministik:** Terhadap `libass` C versi yang dipatok di CI (eksklusif lewat `ass-diff-test` dengan font berlisensi terbuka di `fixtures/fonts/` dan fallback OS dimatikan):
+*   **G3 — Paritas Visual Terukur pada Suite 18 Fixture Deterministik:** Terhadap `libass` C versi yang dipatok di CI (eksklusif lewat `ass-diff-test` dengan font berlisensi terbuka di `fixtures/fonts/` dan fallback OS dimatikan):
     *   Fixture kategori `dialogue` (Latin, CJK, BiDi Arab berbasis OpenType, `\pos`, `\an`, `\bord`, `\shad`, `WrapStyle 0..3`): `bbox_delta_px <= 2` dan `SSIM_RGB >= 0.96`.
     *   Fixture kategori `typesetting` (`\p1`, 3D `\frx`/`\fry`/`\frz`/`\org`, `\t`, `\move`, `\fad`/`\fade`, `\blur`/`\be`, `\clip`/`\iclip`, `\k`/`\kf`, `Collisions: Normal`): `SSIM_RGB >= 0.95`.
 *   **G4 — Memory Safety & Ketahanan Input:** Crate `ass-core` memasang `#![forbid(unsafe_code)]`; seluruh blok `unsafe` terbatas pada `ass-capi`. Untuk input tidak valid atau melampaui batas eksplisit pada bagian Non-Functional Requirements (`ReadOrder` negatif/`>= 1_000_000_000`, UUencode rusak, `\blur > 32.0`, `\p1 > 16_384` perintah, `\fs > 4096.0`), engine tidak mengalami panic melewati batas ABI, UB, maupun alokasi tanpa batas.
@@ -65,7 +65,7 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 
 ### CUJ 3: Pengujian Regresi Visual Otomatis (`ass-diff-test`)
 
-*   **Given**: Lingkungan Linux dengan `libass` C referensi terpasang (dev-only) dan 16 fixture deterministik di `fixtures/` beserta font terbuka di `fixtures/fonts/`.
+*   **Given**: Lingkungan Linux dengan `libass` C referensi terpasang (dev-only) dan 18 fixture deterministik di `fixtures/` beserta font terbuka di `fixtures/fonts/`.
 *   **When**: Pengembang menjalankan `cargo run -p ass-diff-test --release -- --fixtures fixtures/ --out target/diff/`.
 *   **Then**: Harness mengomposit kedua output ke latar `#808080`, menghitung `SSIM_RGB` pada *padded union bounding box* dan `bbox_delta_px`, menulis `report.json` beserta PNG `ref | rust | diff` khusus fixture yang gagal, dan keluar dengan kode non-zero bila ada fixture di bawah ambang G3.
 
@@ -272,7 +272,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
     *   *Checkpoint:* seluruh fixture kategori `dialogue` lulus `bbox_delta_px <= 2` & `SSIM_RGB >= 0.96`; pemutaran MKV `mpv` (`--vo=image`) dan hardsub FFmpeg lulus exit 0 dengan subtitle ter-render; 0 crash/OOM diamati pada fuzz 300s.
 *   **Fase 2 (Minggu 7–11) — Vector & Effects:**
     *   Implementasi `\p1` (`m, n, l, b, s, p, c`, `\pbo`), transformasi 3D + homogeneous near-plane clipping (kalibrasi konstanta `z_cam` terhadap `ass-diff-test`), `\t`/`\move`/`\fad`/`\fade`, `\be` + blur dinamis (`sigma <= 2.0` Gaussian, `> 2.0` 3-pass sliding-window box blur), rect & vector `\clip`/`\iclip`, karaoke `\k`/`\kf`/`\K` dual-layer, dan `Collisions: Normal`.
-    *   *Checkpoint:* seluruh 16 fixture (`dialogue` dan `typesetting`) lulus ambang G3.
+    *   *Checkpoint:* seluruh 18 fixture (`dialogue` dan `typesetting`) lulus ambang G3.
 *   **Fase 3 (Minggu 12–16) — Benchmark, Targeted Caching & Hardening:**
     *   Ukur baseline *uncached* terlebih dahulu (`cargo run -p ass-diff-test --release -- --bench --no-cache`).
     *   Aktifkan `cache.rs` (pre-layout change check `0`/`2` dengan indeks interval terurut, LRU `64 MiB` OS font store, `OutlineCache` `16 MiB`, `GlyphBitmapCache` `32 MiB` khusus 2D tanpa `be`/`blur`).
