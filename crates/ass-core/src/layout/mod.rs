@@ -1025,7 +1025,8 @@ fn build_single_event(
                     .get(&g.karaoke_span_id)
                     .copied()
                     .unwrap_or((x_px, x_px + Fixed26_6(g.adv_26_6).to_f32()));
-                let is_unlit_ko = g.karaoke_span_id != 0 && g.karaoke_is_outline && g.karaoke_prog < 1.0;
+                let is_unlit_ko =
+                    g.karaoke_span_id != 0 && g.karaoke_is_outline && g.karaoke_prog < 1.0;
                 let k_prog = if g.karaoke_span_id == 0 || g.karaoke_is_outline {
                     1.0
                 } else if g.karaoke_is_sweep {
@@ -1045,7 +1046,11 @@ fn build_single_event(
                     scale_y: g.scale_y,
                     faux_bold: g.faux_bold,
                     faux_italic: g.faux_italic,
-                    fill_color: ass_colour_to_rgba_u32(st.primary_colour),
+                    fill_color: if is_unlit_ko {
+                        ass_colour_to_rgba_u32(st.secondary_colour)
+                    } else {
+                        ass_colour_to_rgba_u32(st.primary_colour)
+                    },
                     secondary_color: ass_colour_to_rgba_u32(st.secondary_colour),
                     outline_color: if is_unlit_ko {
                         ass_colour_to_rgba_u32(st.outline_colour) | 0xFF
@@ -1053,8 +1058,8 @@ fn build_single_event(
                         ass_colour_to_rgba_u32(st.outline_colour)
                     },
                     shadow_color: ass_colour_to_rgba_u32(st.back_colour),
-                    bord_x_px: if is_unlit_ko { 0.0 } else { (st.bord_x * bsx) as f32 },
-                    bord_y_px: if is_unlit_ko { 0.0 } else { (st.bord_y * bsy) as f32 },
+                    bord_x_px: (st.bord_x * bsx) as f32,
+                    bord_y_px: (st.bord_y * bsy) as f32,
                     shad_x_px: (st.shad_x * bsx) as f32,
                     shad_y_px: (st.shad_y * bsy) as f32,
                     be: st.be,
@@ -1213,6 +1218,8 @@ fn shape_paragraph(
         faux_italic: bool,
         font_size_bits: u64,
         spacing_bits: u64,
+        scale_x_bits: u64,
+        scale_y_bits: u64,
     }
     let mut rchars = Vec::with_capacity(para.len());
     for (sc, &lvl) in para.iter().zip(levels.iter()) {
@@ -1235,6 +1242,8 @@ fn shape_paragraph(
             faux_italic: req_it && !actual_it,
             font_size_bits: st.font_size.to_bits(),
             spacing_bits: st.spacing.to_bits(),
+            scale_x_bits: st.scale_x.to_bits(),
+            scale_y_bits: st.scale_y.to_bits(),
         });
     }
 
@@ -1245,6 +1254,8 @@ fn shape_paragraph(
             rchars[start].font_id,
             rchars[start].font_size_bits,
             rchars[start].spacing_bits,
+            rchars[start].scale_x_bits,
+            rchars[start].scale_y_bits,
             rchars[start].level,
             rchars[start].faux_bold,
             rchars[start].faux_italic,
@@ -1255,6 +1266,8 @@ fn shape_paragraph(
                 rchars[end].font_id,
                 rchars[end].font_size_bits,
                 rchars[end].spacing_bits,
+                rchars[end].scale_x_bits,
+                rchars[end].scale_y_bits,
                 rchars[end].level,
                 rchars[end].faux_bold,
                 rchars[end].faux_italic,
@@ -1281,8 +1294,8 @@ fn shape_paragraph(
         let upem_to_px_y = em_size_px / upem;
         let upem_to_px_x = upem_to_px_y * sx;
         let spacing_px = st0.spacing * fs_scale.scale_x;
-        let asc_px = (ascent * em_size_px / upem) as f32;
-        let desc_px = (descent * em_size_px / upem) as f32;
+        let asc_px = (ascent * em_size_px / upem * sy) as f32;
+        let desc_px = (descent * em_size_px / upem * sy) as f32;
 
         let mut run_str = String::new();
         let mut byte_to_char_idx = Vec::with_capacity(run.len());
@@ -1290,7 +1303,7 @@ fn shape_paragraph(
             byte_to_char_idx.push((run_str.len(), i));
             run_str.push(rc.sc.ch);
         }
-        let rtl = key.3 % 2 == 1;
+        let rtl = key.5 % 2 == 1;
         if let Some(mut shaped) = shape_run(Arc::clone(&bytes), face_index, &run_str, rtl, kerning)
         {
             if rtl {
@@ -1311,16 +1324,16 @@ fn shape_paragraph(
                     glyph_id: g.glyph_id,
                     adv_26_6: Fixed26_6::from_f64(g.x_advance as f64 * upem_to_px_x + spacing_px).0,
                     x_off_26_6: Fixed26_6::from_f64(g.x_offset as f64 * upem_to_px_x).0,
-                    y_off_px: (g.y_offset as f64 * upem_to_px_y) as f32,
+                    y_off_px: (g.y_offset as f64 * upem_to_px_y * sy) as f32,
                     em_size_px: em_size_px as f32,
                     asc_px,
                     desc_px,
                     scale_x: sx as f32,
                     scale_y: sy as f32,
-                    faux_bold: key.4,
-                    faux_italic: key.5,
+                    faux_bold: key.6,
+                    faux_italic: key.7,
                     style_idx: rc.style_idx,
-                    bidi_level: key.3,
+                    bidi_level: key.5,
                     break_after: false,
                     karaoke_span_id: rc.sc.karaoke_span_id,
                     karaoke_prog: rc.sc.karaoke_prog,
