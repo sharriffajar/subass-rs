@@ -222,7 +222,7 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
     *   Dialog standar (2 baris, `<= 80` glyph, `\bord 2`, `\shad 1`): `<= 2 ms/frame`.
     *   Heavy typesetting (5 event aktif, `150` glyph, 1 shape `\p1` `<= 200` perintah, 3D, `\blur 8.0`): `<= 10 ms/frame`.
     *   Frame statis (`detect_change == 0`): `< 0.1 ms/frame`.
-    *   Batas cache default Fase 3: OS font store `<= 64 MiB`, `OutlineCache` `<= 16 MiB`, `GlyphBitmapCache` `<= 32 MiB` (dikendalikan lewat `ass_set_cache_limits`).
+    *   Batas cache default Fase 3: OS font store `<= 64 MiB`, `OutlineCache` `<= 16 MiB`, `GlyphBitmapCache` `<= 32 MiB`. `ass_set_cache_limits(renderer, glyph_max, bitmap_max_size)` memetakan `glyph_max > 0` ke batas jumlah entri `GlyphBitmapCache` (0 = default/tanpa batas entri) dan `bitmap_max_size > 0` (MiB) ke total budget bitmap glyph+event (`<= 0` mengembalikan default `32 MiB`).
 *   **Lisensi:** Lisensi ganda `MIT OR Apache-2.0` (kompatibel dengan seluruh crate Rust yang digunakan; tidak menautkan `libass` ISC ke artefak rilis).
 *   **Rollout & Rollback:** Integrasi memakai `LD_PRELOAD=./target/release/libass.so.9` tanpa menimpa `/usr/lib/libass.so.9`; rollback dilakukan dengan menghapus variabel lingkungan `LD_PRELOAD`.
 

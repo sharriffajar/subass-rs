@@ -73,6 +73,7 @@ pub struct RenderConfig {
     pub use_margins: bool,
     pub cache_enabled: bool,
     pub glyph_cache_bytes: usize,
+    pub glyph_cache_max_entries: usize,
     pub outline_cache_bytes: usize,
 }
 
@@ -94,6 +95,7 @@ impl Default for RenderConfig {
             use_margins: false,
             cache_enabled: true,
             glyph_cache_bytes: 32 * 1024 * 1024,
+            glyph_cache_max_entries: 0,
             outline_cache_bytes: 16 * 1024 * 1024,
         }
     }
@@ -141,7 +143,11 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(cfg: RenderConfig) -> Self {
-        let caches = cache::RenderCaches::new(cfg.outline_cache_bytes, cfg.glyph_cache_bytes);
+        let caches = cache::RenderCaches::new(
+            cfg.outline_cache_bytes,
+            cfg.glyph_cache_bytes,
+            cfg.glyph_cache_max_entries,
+        );
         Self {
             cfg,
             last_images: Vec::new(),
@@ -150,8 +156,11 @@ impl Renderer {
     }
 
     pub fn set_config(&mut self, cfg: RenderConfig) {
-        self.caches
-            .set_limits(cfg.outline_cache_bytes, cfg.glyph_cache_bytes);
+        self.caches.set_limits(
+            cfg.outline_cache_bytes,
+            cfg.glyph_cache_bytes,
+            cfg.glyph_cache_max_entries,
+        );
         if !cfg.cache_enabled {
             self.caches.clear();
         } else {

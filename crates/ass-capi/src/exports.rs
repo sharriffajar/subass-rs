@@ -395,6 +395,28 @@ pub unsafe extern "C" fn ass_set_use_margins(priv_: *mut ASS_Renderer, use_m: c_
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ass_set_aspect_ratio(
+    priv_: *mut ASS_Renderer,
+    dar: c_double,
+    sar: c_double,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if priv_.is_null() {
+            return;
+        }
+        let r = unsafe { &mut *priv_ };
+        if dar > 0.0 && sar > 0.0 {
+            r.cfg.dar = dar as f32;
+            r.cfg.sar = sar as f32;
+            r.cfg.aspect_mode = AspectMode::Ratio;
+        } else {
+            r.cfg.aspect_mode = AspectMode::Default;
+        }
+        r.renderer.set_config(r.cfg.clone());
+    }));
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ass_set_pixel_aspect(priv_: *mut ASS_Renderer, par: c_double) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if priv_.is_null() {
@@ -448,6 +470,39 @@ pub unsafe extern "C" fn ass_set_line_position(priv_: *mut ASS_Renderer, line_po
         r.cfg.line_position = line_position;
         r.renderer.set_config(r.cfg.clone());
     }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ass_set_cache_limits(
+    priv_: *mut ASS_Renderer,
+    glyph_max: c_int,
+    bitmap_max_size: c_int,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if priv_.is_null() {
+            return;
+        }
+        let r = unsafe { &mut *priv_ };
+        r.cfg.glyph_cache_max_entries = if glyph_max > 0 { glyph_max as usize } else { 0 };
+        r.cfg.glyph_cache_bytes = if bitmap_max_size > 0 {
+            (bitmap_max_size as usize).saturating_mul(1024 * 1024)
+        } else {
+            RenderConfig::default().glyph_cache_bytes
+        };
+        r.renderer.set_config(r.cfg.clone());
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ass_fonts_update(priv_: *mut ASS_Renderer) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if priv_.is_null() {
+            0
+        } else {
+            1
+        }
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -853,6 +908,41 @@ pub unsafe extern "C" fn ass_render_frame(
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn cache_limits_aspect_ratio_and_fonts_update() {
+        unsafe {
+            let lib = ass_library_init();
+            assert!(!lib.is_null());
+            let renderer = ass_renderer_init(lib);
+            assert!(!renderer.is_null());
+
+            ass_set_cache_limits(renderer, 128, 4);
+            assert_eq!((*renderer).cfg.glyph_cache_max_entries, 128);
+            assert_eq!((*renderer).cfg.glyph_cache_bytes, 4 * 1024 * 1024);
+            ass_set_cache_limits(renderer, 0, 0);
+            assert_eq!((*renderer).cfg.glyph_cache_max_entries, 0);
+            assert_eq!(
+                (*renderer).cfg.glyph_cache_bytes,
+                RenderConfig::default().glyph_cache_bytes
+            );
+            ass_set_cache_limits(ptr::null_mut(), 10, 10);
+
+            ass_set_aspect_ratio(renderer, 16.0, 9.0);
+            assert_eq!((*renderer).cfg.aspect_mode, AspectMode::Ratio);
+            assert!(((*renderer).cfg.dar - 16.0).abs() < 1e-6);
+            assert!(((*renderer).cfg.sar - 9.0).abs() < 1e-6);
+            ass_set_aspect_ratio(renderer, 0.0, 0.0);
+            assert_eq!((*renderer).cfg.aspect_mode, AspectMode::Default);
+            ass_set_aspect_ratio(ptr::null_mut(), 16.0, 9.0);
+
+            assert_eq!(ass_fonts_update(renderer), 1);
+            assert_eq!(ass_fonts_update(ptr::null_mut()), 0);
+
+            ass_renderer_done(renderer);
+            ass_library_done(lib);
+        }
+    }
 
     #[test]
     fn streaming_chunk_and_render_roundtrip() {

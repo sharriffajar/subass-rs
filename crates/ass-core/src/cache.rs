@@ -154,6 +154,7 @@ pub struct ByteLruCache<K, V> {
     order: VecDeque<K>,
     used_bytes: usize,
     max_bytes: usize,
+    max_entries: usize, // 0 = unlimited
 }
 
 impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
@@ -163,11 +164,18 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
             order: VecDeque::new(),
             used_bytes: 0,
             max_bytes,
+            max_entries: 0,
         }
     }
 
     pub fn set_limit(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;
+        self.evict();
+    }
+
+    /// Limit the number of cached entries (0 = unlimited).
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
         self.evict();
     }
 
@@ -205,8 +213,17 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
         self.used_bytes
     }
 
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     fn evict(&mut self) {
-        while self.used_bytes > self.max_bytes
+        while (self.used_bytes > self.max_bytes
+            || (self.max_entries > 0 && self.map.len() > self.max_entries))
             && let Some(oldest) = self.order.pop_front()
         {
             if let Some((_, b)) = self.map.remove(&oldest) {
@@ -275,15 +292,17 @@ pub struct RenderCaches {
 }
 
 impl RenderCaches {
-    pub fn new(outline_limit: usize, glyph_limit: usize) -> Self {
+    pub fn new(outline_limit: usize, glyph_limit: usize, glyph_max_entries: usize) -> Self {
         // Split the glyph cache budget evenly between per-glyph bitmaps and whole-event layers.
         let glyph_bitmap_limit = glyph_limit / 2;
         let event_bitmap_limit = glyph_limit - glyph_bitmap_limit;
+        let mut glyphs = ByteLruCache::new(glyph_bitmap_limit);
+        glyphs.set_max_entries(glyph_max_entries);
         Self {
             font_generation: 0,
             last_digest: None,
             outlines: ByteLruCache::new(outline_limit),
-            glyphs: ByteLruCache::new(glyph_bitmap_limit),
+            glyphs,
             bitmaps: ByteLruCache::new(event_bitmap_limit),
         }
     }
@@ -298,11 +317,17 @@ impl RenderCaches {
         }
     }
 
-    pub fn set_limits(&mut self, outline_limit: usize, glyph_limit: usize) {
+    pub fn set_limits(
+        &mut self,
+        outline_limit: usize,
+        glyph_limit: usize,
+        glyph_max_entries: usize,
+    ) {
         let glyph_bitmap_limit = glyph_limit / 2;
         let event_bitmap_limit = glyph_limit - glyph_bitmap_limit;
         self.outlines.set_limit(outline_limit);
         self.glyphs.set_limit(glyph_bitmap_limit);
+        self.glyphs.set_max_entries(glyph_max_entries);
         self.bitmaps.set_limit(event_bitmap_limit);
     }
 
@@ -359,5 +384,25 @@ mod tests {
         assert_eq!(c.get(&2), Some(&20));
         c.insert(3, 30, 100);
         assert!(c.get(&3).is_none());
+    }
+
+    #[test]
+    fn byte_lru_entry_limit_evicts_and_resets_to_unlimited() {
+        let mut c: ByteLruCache<u32, u32> = ByteLruCache::new(1024);
+        c.set_max_entries(2);
+        c.insert(1, 10, 1);
+        c.insert(2, 20, 1);
+        c.insert(3, 30, 1);
+        assert_eq!(c.len(), 2);
+        assert!(c.get(&1).is_none());
+        assert_eq!(c.get(&2), Some(&20));
+        c.set_max_entries(1);
+        assert_eq!(c.len(), 1);
+        assert!(c.get(&3).is_none());
+        assert_eq!(c.get(&2), Some(&20));
+        c.set_max_entries(0);
+        c.insert(4, 40, 1);
+        c.insert(5, 50, 1);
+        assert_eq!(c.len(), 3);
     }
 }
