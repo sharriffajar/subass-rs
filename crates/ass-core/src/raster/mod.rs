@@ -859,12 +859,42 @@ fn rasterize_event_glyph_cached(
 
     // 4. Partially swept karaoke (\kf/\K) dual-color Character fills.
     for item in sweep_groups {
-        let Some(mut base) = alloc_zero_vec(buf_len) else {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &i in &item.glyphs {
+            let d = &cached[i];
+            if d.fill.w == 0 || d.fill.h == 0 {
+                continue;
+            }
+            let left = d.ix + d.fill.x;
+            let top = d.iy + d.fill.y;
+            min_x = min_x.min(left);
+            min_y = min_y.min(top);
+            max_x = max_x.max(left + d.fill.w as i32);
+            max_y = max_y.max(top + d.fill.h as i32);
+        }
+        if min_x == i32::MAX {
+            continue;
+        }
+        let sx0 = min_x.max(x0);
+        let sy0 = min_y.max(y0);
+        let sx1 = max_x.min(x0 + w as i32);
+        let sy1 = max_y.min(y0 + h as i32);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            continue;
+        }
+        let sw = (sx1 - sx0) as u32;
+        let sh = (sy1 - sy0) as u32;
+        let swu = sw as usize;
+        let shu = sh as usize;
+        let Some(mut base) = alloc_zero_vec(swu * shu) else {
             return false;
         };
         for &i in &item.glyphs {
             let d = &cached[i];
-            composite_glyph_mask(&mut base, wu, hu, x0, y0, &d.fill, d.ix, d.iy);
+            composite_glyph_mask(&mut base, swu, shu, sx0, sy0, &d.fill, d.ix, d.iy);
         }
         let Some(mut lit) = alloc_zero_vec(base.len()) else {
             return false;
@@ -872,10 +902,10 @@ fn rasterize_event_glyph_cached(
         let Some(mut unlit) = alloc_zero_vec(base.len()) else {
             return false;
         };
-        for row in 0..hu {
-            for col in 0..wu {
-                let px = (x0 + col as i32) as f32;
-                let idx = row * wu + col;
+        for row in 0..shu {
+            for col in 0..swu {
+                let px = (sx0 + col as i32) as f32;
+                let idx = row * swu + col;
                 let a = base[idx];
                 if a == 0 {
                     continue;
@@ -886,8 +916,8 @@ fn rasterize_event_glyph_cached(
                 unlit[idx] = a.saturating_sub(lit[idx]);
             }
         }
-        finalize_and_emit(out, x0, y0, w, h, unlit, item.secondary, ImageKind::Character, ev, cfg);
-        finalize_and_emit(out, x0, y0, w, h, lit, item.primary, ImageKind::Character, ev, cfg);
+        finalize_and_emit(out, sx0, sy0, sw, sh, unlit, item.secondary, ImageKind::Character, ev, cfg);
+        finalize_and_emit(out, sx0, sy0, sw, sh, lit, item.primary, ImageKind::Character, ev, cfg);
     }
     true
 }
