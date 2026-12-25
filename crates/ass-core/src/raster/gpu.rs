@@ -6,6 +6,7 @@
 //! separable blurs and shadow shift on the GPU before premultiplied compositing.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use tiny_skia::{FillRule, Transform};
 
@@ -45,9 +46,12 @@ pub struct GpuEffectLayer {
     pub w: u32,
     pub h: u32,
     pub stride: usize,
-    pub alpha: Vec<u8>,
-    pub cutout: Option<Vec<u8>>,
-    pub clip: Option<Vec<u8>>,
+    /// Shared raw coverage mask (`Arc` avoids copying when reused across shadow/outline/sweep).
+    pub alpha: Arc<Vec<u8>>,
+    /// Shared optional outline fill-subtraction mask.
+    pub cutout: Option<Arc<Vec<u8>>>,
+    /// Shared optional event `\clip`/`\iclip` mask.
+    pub clip: Option<Arc<Vec<u8>>>,
     pub color: u32,
     pub kind: ImageKind,
     /// `\be` binomial passes (`0..=16`).
@@ -115,18 +119,18 @@ fn rasterize_cached_glyph_event_gpu(
     let y0 = layout.y0;
     let w = layout.w;
     let h = layout.h;
-    let clip_buf: Option<Vec<u8>> = ev.clip.as_ref().map(|clip| {
+    let clip_buf: Option<Arc<Vec<u8>>> = ev.clip.as_ref().map(|clip| {
         let mut mask = vec![255u8; layout.len()];
         super::clip::apply_clip(clip, x0, y0, w, h, &mut mask);
-        mask
+        Arc::new(mask)
     });
 
-    let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
+    let mut rendered_outlines: BTreeMap<OutlineKey, Arc<Vec<u8>>> = BTreeMap::new();
     for (okey, idxs) in &layout.outline_groups {
         let Some(buf) = layout.compose(idxs, true) else {
             return;
         };
-        rendered_outlines.insert(*okey, buf);
+        rendered_outlines.insert(*okey, Arc::new(buf));
     }
 
     // 1. Shadow layers (2): defer the shift, clip, and opacity to the GPU.
@@ -144,17 +148,15 @@ fn rasterize_cached_glyph_event_gpu(
         } else {
             None
         };
-        let owned_src: Vec<u8>;
-        let src_buf: &[u8] = if let Some(b) = reused
+        let src_buf: Arc<Vec<u8>> = if let Some(b) = reused
             && layout.outline_groups.len() == 1
         {
-            b.as_slice()
+            Arc::clone(b)
         } else {
             let Some(b) = layout.compose(idxs, *has_bord) else {
                 return;
             };
-            owned_src = b;
-            owned_src.as_slice()
+            Arc::new(b)
         };
         if !src_buf.iter().any(|&a| a > 0) {
             continue;
@@ -165,7 +167,7 @@ fn rasterize_cached_glyph_event_gpu(
             w,
             h,
             stride: w as usize,
-            alpha: src_buf.to_vec(),
+            alpha: src_buf,
             cutout: None,
             clip: clip_buf.clone(),
             color: *color,
@@ -180,13 +182,13 @@ fn rasterize_cached_glyph_event_gpu(
     }
 
     // 2. Outline layers (1): defer cutout subtraction, clip, and opacity to the GPU.
-    let mut fill_all_buf: Option<Vec<u8>> = if layout.outline_groups.is_empty() {
+    let mut fill_all_buf: Option<Arc<Vec<u8>>> = if layout.outline_groups.is_empty() {
         None
     } else {
         let Some(buf) = layout.compose(&layout.fill_all_indices, false) else {
             return;
         };
-        Some(buf)
+        Some(Arc::new(buf))
     };
     let needs_gpu_finalize = ev.clip.is_some() || ev.opacity < 0.9999;
     for (okey, buf) in rendered_outlines {
@@ -220,7 +222,7 @@ fn rasterize_cached_glyph_event_gpu(
     // 3. Character fill layers (0): defer clip and opacity to the GPU when active.
     let reuse_fill_all =
         fill_all_buf.is_some() && layout.fill_groups.len() == 1 && layout.sweep_groups.is_empty();
-    let emit_fill = |out: &mut Vec<GpuLayer>, buf: Vec<u8>, color: u32| {
+    let emit_fill = |out: &mut Vec<GpuLayer>, buf: Arc<Vec<u8>>, color: u32| {
         if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 || !buf.iter().any(|&a| a > 0) {
             return;
         }
@@ -244,6 +246,7 @@ fn rasterize_cached_glyph_event_gpu(
                 sweep: None,
             }));
         } else {
+            let owned = Arc::try_unwrap(buf).unwrap_or_else(|shared| (*shared).clone());
             let mut images = Vec::new();
             finalize_and_emit(
                 &mut images,
@@ -251,7 +254,7 @@ fn rasterize_cached_glyph_event_gpu(
                 y0,
                 w,
                 h,
-                buf,
+                owned,
                 color,
                 ImageKind::Character,
                 ev,
@@ -272,7 +275,7 @@ fn rasterize_cached_glyph_event_gpu(
             let Some(buf) = layout.compose(idxs, false) else {
                 return;
             };
-            emit_fill(out, buf, *color);
+            emit_fill(out, Arc::new(buf), *color);
         }
     }
 
@@ -287,7 +290,7 @@ fn rasterize_cached_glyph_event_gpu(
             y0,
             w,
             h,
-            &base,
+            Arc::new(base),
             clip_buf.as_ref(),
             item.secondary,
             item.primary,
@@ -307,8 +310,8 @@ fn emit_sweep_pair_gpu(
     y0: i32,
     w: u32,
     h: u32,
-    base_alpha: &[u8],
-    clip: Option<&Vec<u8>>,
+    base_alpha: Arc<Vec<u8>>,
+    clip: Option<&Arc<Vec<u8>>>,
     secondary: u32,
     primary: u32,
     blur_be: i32,
@@ -332,7 +335,7 @@ fn emit_sweep_pair_gpu(
             w,
             h,
             stride: w as usize,
-            alpha: base_alpha.to_vec(),
+            alpha: Arc::clone(&base_alpha),
             cutout: None,
             clip: clip_buf.clone(),
             color,
@@ -413,7 +416,7 @@ fn rasterize_line_boxes_gpu(
                 let clip_buf = ev.clip.as_ref().map(|clip| {
                     let mut mask = vec![255u8; w as usize * h as usize];
                     super::clip::apply_clip(clip, x0, y0, w, h, &mut mask);
-                    mask
+                    Arc::new(mask)
                 });
                 out.push(GpuLayer::Effect(GpuEffectLayer {
                     x: x0,
@@ -421,7 +424,7 @@ fn rasterize_line_boxes_gpu(
                     w,
                     h,
                     stride: w as usize,
-                    alpha,
+                    alpha: Arc::new(alpha),
                     cutout: None,
                     clip: clip_buf,
                     color,
@@ -512,25 +515,25 @@ pub fn rasterize_event_gpu(
     let pixel_count = w as usize * h as usize;
     let tx = Transform::from_translate(-(x0 as f32), -(y0 as f32));
 
-    let fill_all_buf: Option<Vec<u8>> = if outline_groups.is_empty() {
+    let fill_all_buf: Option<Arc<Vec<u8>>> = if outline_groups.is_empty() {
         None
     } else {
         let Some(mut fill_all_mask) = alloc_mask(w, h) else {
             return;
         };
         fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
-        Some(fill_all_mask.take())
+        Some(Arc::new(fill_all_mask.take()))
     };
 
-    let clip_buf: Option<Vec<u8>> = ev.clip.as_ref().map(|clip| {
+    let clip_buf: Option<Arc<Vec<u8>>> = ev.clip.as_ref().map(|clip| {
         let mut mask = vec![255u8; pixel_count];
         super::clip::apply_clip(clip, x0, y0, w, h, &mut mask);
-        mask
+        Arc::new(mask)
     });
 
     let emit_effect = |out: &mut Vec<GpuLayer>,
-                       alpha: Vec<u8>,
-                       cutout: Option<Vec<u8>>,
+                       alpha: Arc<Vec<u8>>,
+                       cutout: Option<Arc<Vec<u8>>>,
                        color: u32,
                        kind: ImageKind,
                        blur_be: i32,
@@ -570,7 +573,7 @@ pub fn rasterize_event_gpu(
     };
 
     // Raw (unblurred) outline masks per unique outline group.
-    let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
+    let mut rendered_outlines: BTreeMap<OutlineKey, Arc<Vec<u8>>> = BTreeMap::new();
     for (okey, bez) in &outline_groups {
         let (_, bx_q, by_q, _be, _blur_q) = *okey;
         let Some(path) = kurbo_to_tiny_skia(bez) else {
@@ -585,7 +588,7 @@ pub fn rasterize_event_gpu(
             continue;
         };
         m.fill_path(&stroked, FillRule::Winding, true, tx);
-        rendered_outlines.insert(*okey, m.take());
+        rendered_outlines.insert(*okey, Arc::new(m.take()));
     }
 
     // 1. Shadow layers (2): blur then integer shift, matching the CPU path.
@@ -600,11 +603,10 @@ pub fn rasterize_event_gpu(
         } else {
             None
         };
-        let owned_src: Vec<u8>;
-        let src_buf: &[u8] = if let Some(b) = reused
+        let src_arc: Arc<Vec<u8>> = if let Some(b) = reused
             && outline_groups.len() == 1
         {
-            b.as_slice()
+            Arc::clone(b)
         } else {
             let Some(path) = kurbo_to_tiny_skia(&bez) else {
                 continue;
@@ -621,15 +623,13 @@ pub fn rasterize_event_gpu(
             } else {
                 m.fill_path(&path, FillRule::Winding, true, tx);
             }
-            owned_src = m.take();
-            owned_src.as_slice()
+            Arc::new(m.take())
         };
-        let src_vec = src_buf.to_vec();
         let sigma = (blur_q as f64 / 64.0) as f32;
         if be > 0 || sigma > 0.0 || sx != 0 || sy != 0 || ev.clip.is_some() || ev.opacity < 0.9999 {
             emit_effect(
                 out,
-                src_vec,
+                src_arc,
                 None,
                 color,
                 ImageKind::Shadow,
@@ -639,7 +639,8 @@ pub fn rasterize_event_gpu(
                 sy,
             );
         } else {
-            emit_cpu(out, src_vec, color, ImageKind::Shadow);
+            let owned = Arc::try_unwrap(src_arc).unwrap_or_else(|shared| (*shared).clone());
+            emit_cpu(out, owned, color, ImageKind::Shadow);
         }
     }
 
@@ -665,7 +666,8 @@ pub fn rasterize_event_gpu(
                 0,
             );
         } else if buf.iter().any(|&a| a > 0) {
-            emit_cpu(out, buf, color, ImageKind::Outline);
+            let owned = Arc::try_unwrap(buf).unwrap_or_else(|shared| (*shared).clone());
+            emit_cpu(out, owned, color, ImageKind::Outline);
         }
     }
 
@@ -684,7 +686,17 @@ pub fn rasterize_event_gpu(
         let buf = m.take();
         let sigma = (blur_q as f64 / 64.0) as f32;
         if be > 0 || sigma > 0.0 || needs_gpu_finalize {
-            emit_effect(out, buf, None, color, ImageKind::Character, be, sigma, 0, 0);
+            emit_effect(
+                out,
+                Arc::new(buf),
+                None,
+                color,
+                ImageKind::Character,
+                be,
+                sigma,
+                0,
+                0,
+            );
         } else {
             emit_cpu(out, buf, color, ImageKind::Character);
         }
@@ -707,7 +719,7 @@ pub fn rasterize_event_gpu(
             y0,
             w,
             h,
-            &base,
+            Arc::new(base),
             clip_buf.as_ref(),
             item.secondary,
             item.primary,

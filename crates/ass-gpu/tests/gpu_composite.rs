@@ -516,7 +516,7 @@ fn effect_layer(x: i32, y: i32, w: u32, h: u32, alpha: Vec<u8>, color: u32) -> G
         w,
         h,
         stride: w as usize,
-        alpha,
+        alpha: std::sync::Arc::new(alpha),
         cutout: None,
         clip: None,
         color,
@@ -758,8 +758,8 @@ fn synthetic_effect_cutout_clip_opacity_match_cpu_reference() {
         layer.blur_sigma = 1.2;
         layer.offset_x = 2;
         layer.offset_y = -1;
-        layer.cutout = Some(cutout);
-        layer.clip = Some(clip);
+        layer.cutout = Some(std::sync::Arc::new(cutout));
+        layer.clip = Some(std::sync::Arc::new(clip));
         layer.opacity = 0.6;
         let actual = render_effect_layers(gpu, &mut compositor, width, height, &[layer.clone()]);
         let expected_image = cpu_finalized_effect_layer(&layer);
@@ -982,7 +982,7 @@ fn synthetic_effect_sweep_matches_cpu_reference() {
             let mut layer = effect_layer(5, 4, w, h, alpha.clone(), color(240, 120, 40, 200));
             layer.blur_be = 1;
             layer.blur_sigma = 1.5;
-            layer.clip = Some(clip.clone());
+            layer.clip = Some(std::sync::Arc::new(clip.clone()));
             layer.opacity = 0.8;
             layer.sweep = Some(GpuSweep {
                 split_x: 5.0 + 13.5,
@@ -1033,18 +1033,18 @@ fn effect_pool_reuses_slots_across_frames() {
                 primary: iteration % 3 == 0,
             });
             if iteration % 3 != 0 {
-                second.cutout = Some(
+                second.cutout = Some(std::sync::Arc::new(
                     (0..w * h)
                         .map(|i| ((i * 5 + iteration as u32) % 96) as u8)
                         .collect(),
-                );
+                ));
             }
             if iteration % 2 == 1 {
-                second.clip = Some(
+                second.clip = Some(std::sync::Arc::new(
                     (0..w * h)
                         .map(|i| if i % 5 == 0 { 128 } else { 255 })
                         .collect(),
-                );
+                ));
             }
             let layers = [first, second];
             let wrapped: Vec<GpuLayer> = layers.iter().cloned().map(GpuLayer::Effect).collect();
@@ -1124,18 +1124,18 @@ fn validates_effect_layer_buffers() {
 
         let mut bad_stride = base.clone();
         bad_stride.stride = 3;
-        bad_stride.alpha = vec![255; 6];
+        bad_stride.alpha = std::sync::Arc::new(vec![255; 6]);
         let mut short_alpha = base.clone();
-        short_alpha.alpha = vec![255; 7];
+        short_alpha.alpha = std::sync::Arc::new(vec![255; 7]);
         let mut short_cutout = base.clone();
-        short_cutout.cutout = Some(vec![0; 7]);
+        short_cutout.cutout = Some(std::sync::Arc::new(vec![0; 7]));
         let mut short_clip = base.clone();
-        short_clip.clip = Some(vec![0; 7]);
+        short_clip.clip = Some(std::sync::Arc::new(vec![0; 7]));
         let mut too_wide = base.clone();
         let max_dim = gpu.device.limits().max_texture_dimension_2d;
         too_wide.w = max_dim + 1;
         too_wide.stride = too_wide.w as usize;
-        too_wide.alpha = vec![0; too_wide.stride * too_wide.h as usize];
+        too_wide.alpha = std::sync::Arc::new(vec![0; too_wide.stride * too_wide.h as usize]);
 
         for (name, layer) in [
             ("stride", bad_stride),

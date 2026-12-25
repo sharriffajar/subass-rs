@@ -523,6 +523,7 @@ impl GpuCompositor {
             label: Some("ass-gpu-composite-encoder"),
         });
         let mut effect_slots: Vec<usize> = Vec::new();
+        self.effects.begin_frame();
         for item in &active {
             if let ActiveLayer::Effect { layer } = item {
                 let slot_index = effect_slots.len();

@@ -177,7 +177,7 @@ struct EffectSlot {
     blur_bind_groups: Vec<wgpu::BindGroup>,
     blur_bind_len: Option<usize>,
     finalize_bind_group: Option<wgpu::BindGroup>,
-    finalize_bind_key: Option<(usize, bool)>,
+    finalize_bind_key: Option<(usize, usize)>,
 }
 
 impl EffectSlot {
@@ -202,6 +202,8 @@ pub(crate) struct EffectEngine {
     scratch_r8: Vec<u8>,
     scratch_aux: Vec<u8>,
     scratch_uniform: Vec<u8>,
+    /// Per-frame `(w, h, cutout_ptr, clip_ptr, owner_slot)` for deduplicating shared `aux` uploads.
+    frame_aux_owners: Vec<(u32, u32, usize, usize, usize)>,
 }
 
 impl EffectEngine {
@@ -390,7 +392,12 @@ impl EffectEngine {
             scratch_r8: Vec::new(),
             scratch_aux: Vec::new(),
             scratch_uniform: Vec::new(),
+            frame_aux_owners: Vec::new(),
         }
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        self.frame_aux_owners.clear();
     }
 
     pub(crate) fn composite_bind_group(&self, slot_index: usize) -> &wgpu::BindGroup {
@@ -424,6 +431,7 @@ impl EffectEngine {
             scratch_r8,
             scratch_aux,
             scratch_uniform,
+            frame_aux_owners,
         } = self;
         let w = layer.w;
         let h = layer.h;
@@ -431,6 +439,24 @@ impl EffectEngine {
         let has_cutout = layer.cutout.is_some();
         let has_clip = layer.clip.is_some();
         let has_aux = has_cutout || has_clip;
+        let cutout_addr = layer
+            .cutout
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize);
+        let clip_addr = layer
+            .clip
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize);
+        let shared_aux_owner = if has_aux {
+            frame_aux_owners
+                .iter()
+                .find(|&&(ow, oh, oc, ol, _)| {
+                    ow == w && oh == h && oc == cutout_addr && ol == clip_addr
+                })
+                .map(|&(_, _, _, _, owner)| owner)
+        } else {
+            None
+        };
 
         while slots.len() <= slot_index {
             slots.push(EffectSlot::default());
@@ -454,7 +480,9 @@ impl EffectEngine {
             layer,
         );
 
-        if has_aux {
+        let aux_owner_slot = if let Some(owner) = shared_aux_owner {
+            owner
+        } else if has_aux {
             intermediates_changed |= ensure_slot_texture(
                 device,
                 &mut slot.aux,
@@ -470,7 +498,11 @@ impl EffectEngine {
                 &slot.aux.as_ref().expect("aux texture").texture,
                 layer,
             );
-        }
+            frame_aux_owners.push((w, h, cutout_addr, clip_addr, slot_index));
+            slot_index
+        } else {
+            usize::MAX
+        };
 
         if !ops.is_empty() {
             intermediates_changed |= ensure_slot_texture(
@@ -529,8 +561,9 @@ impl EffectEngine {
                 }));
         }
 
-        scratch_uniform.clear();
-        scratch_uniform.resize(uniform_size as usize, 0);
+        if scratch_uniform.len() < uniform_size as usize {
+            scratch_uniform.resize(uniform_size as usize, 0);
+        }
         for (index, &op) in ops.iter().enumerate() {
             let uniform = blur_uniform(op, index == 0);
             let offset = index as u64 * uniform_stride;
@@ -626,22 +659,48 @@ impl EffectEngine {
             );
         }
 
-        let finalize_key = (ops.len(), has_aux);
-        if slot.finalize_bind_key != Some(finalize_key) || slot.finalize_bind_group.is_none() {
-            let source_view = &slot.source.as_ref().expect("source texture").view;
-            let final_source_view: &wgpu::TextureView = if ops.is_empty() {
-                source_view
-            } else if ops.len() % 2 == 1 {
-                &slot.ping_a.as_ref().expect("ping a texture").view
+        let finalize_key = (ops.len(), aux_owner_slot);
+        if slots[slot_index].finalize_bind_key != Some(finalize_key)
+            || slots[slot_index].finalize_bind_group.is_none()
+        {
+            let (final_source_view, aux_binding, uniform_buffer) = if aux_owner_slot != usize::MAX
+                && aux_owner_slot != slot_index
+            {
+                let (head, tail) = slots.split_at_mut(slot_index);
+                let owner_aux = &head[aux_owner_slot].aux.as_ref().expect("owner aux").view;
+                let cur = &tail[0];
+                let fsv = if ops.is_empty() {
+                    &cur.source.as_ref().expect("source texture").view
+                } else if ops.len() % 2 == 1 {
+                    &cur.ping_a.as_ref().expect("ping a texture").view
+                } else {
+                    &cur.ping_b.as_ref().expect("ping b texture").view
+                };
+                (
+                    fsv,
+                    owner_aux,
+                    cur.uniform_buffer.as_ref().expect("uniform buffer"),
+                )
             } else {
-                &slot.ping_b.as_ref().expect("ping b texture").view
+                let cur = &slots[slot_index];
+                let fsv = if ops.is_empty() {
+                    &cur.source.as_ref().expect("source texture").view
+                } else if ops.len() % 2 == 1 {
+                    &cur.ping_a.as_ref().expect("ping a texture").view
+                } else {
+                    &cur.ping_b.as_ref().expect("ping b texture").view
+                };
+                let aux_view = if has_aux {
+                    &cur.aux.as_ref().expect("aux texture").view
+                } else {
+                    dummy_aux_view
+                };
+                (
+                    fsv,
+                    aux_view,
+                    cur.uniform_buffer.as_ref().expect("uniform buffer"),
+                )
             };
-            let aux_binding: &wgpu::TextureView = if has_aux {
-                &slot.aux.as_ref().expect("aux texture").view
-            } else {
-                dummy_aux_view
-            };
-            let uniform_buffer = slot.uniform_buffer.as_ref().expect("uniform buffer");
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ass-gpu-effect-finalize-bind-group"),
                 layout: finalize_layout,
@@ -666,16 +725,21 @@ impl EffectEngine {
                     },
                 ],
             });
-            slot.finalize_bind_group = Some(bind_group);
-            slot.finalize_bind_key = Some(finalize_key);
+            slots[slot_index].finalize_bind_group = Some(bind_group);
+            slots[slot_index].finalize_bind_key = Some(finalize_key);
         }
-        let final_view = &slot.final_tex.as_ref().expect("final texture").view;
+        let final_view = &slots[slot_index]
+            .final_tex
+            .as_ref()
+            .expect("final texture")
+            .view;
         record_fullscreen_pass(
             encoder,
             "ass-gpu-effect-finalize-pass",
             final_view,
             finalize_pipeline,
-            slot.finalize_bind_group
+            slots[slot_index]
+                .finalize_bind_group
                 .as_ref()
                 .expect("finalize bind group"),
         );
@@ -795,15 +859,21 @@ fn write_r8_into(
     layer: &GpuEffectLayer,
 ) {
     let padded_width = align_up_u32(layer.w, super::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let total = padded_width as usize * layer.h as usize;
-    data.clear();
-    data.resize(total, 0);
     let src_width = layer.w as usize;
-    for row in 0..layer.h as usize {
-        let src = row * layer.stride;
-        let dst = row * padded_width as usize;
-        data[dst..dst + src_width].copy_from_slice(&layer.alpha[src..src + src_width]);
-    }
+    let total = padded_width as usize * layer.h as usize;
+    let bytes: &[u8] = if layer.stride == padded_width as usize && layer.alpha.len() >= total {
+        &layer.alpha[..total]
+    } else {
+        if data.len() < total {
+            data.resize(total, 0);
+        }
+        for row in 0..layer.h as usize {
+            let src = row * layer.stride;
+            let dst = row * padded_width as usize;
+            data[dst..dst + src_width].copy_from_slice(&layer.alpha[src..src + src_width]);
+        }
+        &data[..total]
+    };
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -811,7 +881,7 @@ fn write_r8_into(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        data,
+        bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded_width),
@@ -831,20 +901,54 @@ fn write_aux_into(
     texture: &wgpu::Texture,
     layer: &GpuEffectLayer,
 ) {
+    let w = layer.w as usize;
+    let h = layer.h as usize;
     let row_bytes = layer.w * 2;
     let padded_bytes = align_up_u32(row_bytes, super::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let total = padded_bytes as usize * layer.h as usize;
-    data.clear();
-    data.resize(total, 0);
-    for row in 0..layer.h as usize {
-        let src_row = row * layer.stride;
-        let dst_row = row * padded_bytes as usize;
-        for col in 0..layer.w as usize {
-            let cutout = layer.cutout.as_ref().map_or(0, |buf| buf[src_row + col]);
-            let clip = layer.clip.as_ref().map_or(0, |buf| buf[src_row + col]);
-            data[dst_row + col * 2] = cutout;
-            data[dst_row + col * 2 + 1] = clip;
+    let padded_u = padded_bytes as usize;
+    let total = padded_u * h;
+    if data.len() < total {
+        data.resize(total, 0);
+    }
+    match (layer.cutout.as_deref(), layer.clip.as_deref()) {
+        (Some(cutout), Some(clip)) => {
+            for row in 0..h {
+                let src_row = row * layer.stride;
+                let dst_row = row * padded_u;
+                let c_row = &cutout[src_row..src_row + w];
+                let l_row = &clip[src_row..src_row + w];
+                let out = &mut data[dst_row..dst_row + w * 2];
+                for ((dst, &cut), &clp) in out.as_chunks_mut::<2>().0.iter_mut().zip(c_row).zip(l_row) {
+                    dst[0] = cut;
+                    dst[1] = clp;
+                }
+            }
         }
+        (Some(cutout), None) => {
+            for row in 0..h {
+                let src_row = row * layer.stride;
+                let dst_row = row * padded_u;
+                let c_row = &cutout[src_row..src_row + w];
+                let out = &mut data[dst_row..dst_row + w * 2];
+                for (dst, &cut) in out.as_chunks_mut::<2>().0.iter_mut().zip(c_row) {
+                    dst[0] = cut;
+                    dst[1] = 0;
+                }
+            }
+        }
+        (None, Some(clip)) => {
+            for row in 0..h {
+                let src_row = row * layer.stride;
+                let dst_row = row * padded_u;
+                let l_row = &clip[src_row..src_row + w];
+                let out = &mut data[dst_row..dst_row + w * 2];
+                for (dst, &clp) in out.as_chunks_mut::<2>().0.iter_mut().zip(l_row) {
+                    dst[0] = 0;
+                    dst[1] = clp;
+                }
+            }
+        }
+        (None, None) => return,
     }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -853,7 +957,7 @@ fn write_aux_into(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        data,
+        &data[..total],
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded_bytes),

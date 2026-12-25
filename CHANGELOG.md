@@ -54,6 +54,19 @@ change set.
   `0.898 / 0.697 / 1.057 / 1.803 / 3.000 ms` (about `0.4–1.1 ms` slower than
   milestone 3 due to extra PCIe uploads for `cutout`/`clip` buffers and
   `Rgba16Float` finalize passes on unblurred layers).
+- **GPU M4 upload & `aux` deduplication optimization:** `GpuEffectLayer`
+  now stores `alpha`, `cutout`, and `clip` in `Arc<Vec<u8>>` to eliminate
+  per-layer CPU copies when shared across shadow/outline/sweep layers;
+  `EffectEngine` deduplicates identical `(w, h, cutout, clip)` uploads per frame
+  via `Arc::as_ptr`, uploads aligned `R8Unorm` masks directly without staging,
+  uses branchless `as_chunks_mut::<2>` packing in `write_aux_into`, and grows
+  staging/uniform buffers without per-layer zero-fills. Verified on real
+  **Vulkan Tesla T4 (NVIDIA, driver `580.82.7.0`)**: uncached end-to-end medians
+  improved to `5.079 ms` (`blur_1080p`), `8.132 ms` (`shadow_1080p`),
+  `5.055 ms` (`heavy_1080p`), `10.661 ms` (`layered_1080p`), and `9.605 ms`
+  (`heavy_4k`); GPU composite-only medians `0.788 / 0.586 / 0.996 / 1.588 /
+  2.532 ms` (beating milestone 3 composite-only on `blur_1080p`, `heavy_1080p`,
+  and `heavy_4k`, and tying `layered_1080p`); all `max_delta <= 2`.
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
