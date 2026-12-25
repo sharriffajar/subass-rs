@@ -59,6 +59,12 @@ pub struct GpuEffectLayer {
     /// When `Some`, `ass-gpu` rasterizes `slot.source` directly on the GPU via
     /// `VectorFillRasterizer` instead of uploading `alpha` from CPU.
     pub source_segments: Option<Arc<Vec<[f32; 4]>>>,
+    /// Optional anisotropic stroke radii `[rx, ry]` for `source_segments`.
+    ///
+    /// When `None`, `source_segments` is rasterized as a non-zero winding fill.
+    /// When `Some([rx, ry])`, `source_segments` is rasterized as a round-cap,
+    /// round-join anisotropic stroke matching `stroke_path_anisotropic`.
+    pub source_stroke: Option<[f32; 2]>,
     pub color: u32,
     pub kind: ImageKind,
     /// `\be` binomial passes (`0..=16`).
@@ -131,6 +137,55 @@ pub fn flatten_bezpath_to_segments(
     if let (Some(c), Some(s)) = (cur, start) {
         push_seg(&mut segs, c, s);
     }
+    segs
+}
+
+/// Flatten a `kurbo::BezPath` into line segments `[x0, y0, x1, y1]` shifted by
+/// `(tx_x, tx_y)` for GPU anisotropic stroke rasterization.
+///
+/// Unlike [`flatten_bezpath_to_segments`], this retains horizontal segments because
+/// their stroke extends vertically by `±ry`.
+pub fn flatten_bezpath_to_stroke_segments(
+    path: &BezPath,
+    tx_x: f32,
+    tx_y: f32,
+    tolerance: f64,
+) -> Vec<[f32; 4]> {
+    let mut segs = Vec::new();
+    let mut start: Option<(f32, f32)> = None;
+    let mut cur: Option<(f32, f32)> = None;
+    let push_seg = |segs: &mut Vec<[f32; 4]>, a: (f32, f32), b: (f32, f32)| {
+        if a.0.is_finite()
+            && a.1.is_finite()
+            && b.0.is_finite()
+            && b.1.is_finite()
+            && ((b.0 - a.0).abs() >= 1e-6 || (b.1 - a.1).abs() >= 1e-6)
+        {
+            segs.push([a.0, a.1, b.0, b.1]);
+        }
+    };
+    let tol = tolerance.max(0.05);
+    kurbo::flatten(path.iter(), tol, |el| match el {
+        PathEl::MoveTo(p) => {
+            let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
+            start = Some(pt);
+            cur = Some(pt);
+        }
+        PathEl::LineTo(p) => {
+            let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
+            if let Some(c) = cur {
+                push_seg(&mut segs, c, pt);
+            }
+            cur = Some(pt);
+        }
+        PathEl::ClosePath => {
+            if let (Some(c), Some(s)) = (cur, start) {
+                push_seg(&mut segs, c, s);
+            }
+            cur = start;
+        }
+        _ => {}
+    });
     segs
 }
 
@@ -239,6 +294,7 @@ fn rasterize_cached_glyph_event_gpu(
             cutout: None,
             clip: clip_buf.clone(),
             source_segments: None,
+            source_stroke: None,
             color: *color,
             kind: ImageKind::Shadow,
             blur_be: 0,
@@ -278,6 +334,7 @@ fn rasterize_cached_glyph_event_gpu(
             cutout: fill_all_buf.clone(),
             clip: clip_buf.clone(),
             source_segments: None,
+            source_stroke: None,
             color,
             kind: ImageKind::Outline,
             blur_be: 0,
@@ -307,6 +364,7 @@ fn rasterize_cached_glyph_event_gpu(
                 cutout: None,
                 clip: clip_buf.clone(),
                 source_segments: None,
+                source_stroke: None,
                 color,
                 kind: ImageKind::Character,
                 blur_be: 0,
@@ -410,6 +468,7 @@ fn emit_sweep_pair_gpu(
             cutout: None,
             clip: clip_buf.clone(),
             source_segments: None,
+            source_stroke: None,
             color,
             kind: ImageKind::Character,
             blur_be: be,
@@ -500,6 +559,7 @@ fn rasterize_line_boxes_gpu(
                     cutout: None,
                     clip: clip_buf,
                     source_segments: None,
+                    source_stroke: None,
                     color,
                     kind,
                     blur_be: be,
@@ -657,6 +717,7 @@ fn rasterize_event_gpu_inner(
             cutout,
             clip: clip_buf.clone(),
             source_segments: None,
+            source_stroke: None,
             color,
             kind,
             blur_be,
@@ -674,15 +735,38 @@ fn rasterize_event_gpu_inner(
         out.extend(images.into_iter().map(GpuLayer::Image));
     };
 
-    // Raw (unblurred) outline masks per unique outline group.
+    // Raw (unblurred) outline masks or vector stroke segments per unique outline group.
+    let stroke_radii = |bx: f32, by: f32| -> Option<[f32; 2]> {
+        if bx <= 0.0 && by <= 0.0 {
+            return None;
+        }
+        if (bx - by).abs() < 0.01 {
+            Some([bx, bx])
+        } else {
+            Some([bx.max(0.05), by.max(0.05)])
+        }
+    };
+    type StrokeSegments = (Arc<Vec<[f32; 4]>>, [f32; 2]);
     let mut rendered_outlines: BTreeMap<OutlineKey, Arc<Vec<u8>>> = BTreeMap::new();
+    let mut rendered_outline_segs: BTreeMap<OutlineKey, StrokeSegments> = BTreeMap::new();
     for (okey, bez) in &outline_groups {
         let (_, bx_q, by_q, _be, _blur_q) = *okey;
+        let bx = bx_q as f32 / 64.0;
+        let by = by_q as f32 / 64.0;
+        if use_vector_fills {
+            let Some(radii) = stroke_radii(bx, by) else {
+                continue;
+            };
+            let segs = flatten_bezpath_to_stroke_segments(bez, -(x0 as f32), -(y0 as f32), 0.15);
+            if segs.is_empty() {
+                continue;
+            }
+            rendered_outline_segs.insert(*okey, (Arc::new(segs), radii));
+            continue;
+        }
         let Some(path) = kurbo_to_tiny_skia(bez) else {
             continue;
         };
-        let bx = bx_q as f32 / 64.0;
-        let by = by_q as f32 / 64.0;
         let Some(stroked) = stroke_path_anisotropic(&path, bx, by) else {
             continue;
         };
@@ -697,6 +781,68 @@ fn rasterize_event_gpu_inner(
     for ((color, sx_q, sy_q, bx_q, by_q, be, blur_q), (bez, has_bord)) in shadow_groups {
         let sx = (sx_q as f32 / 64.0).round() as i32;
         let sy = (sy_q as f32 / 64.0).round() as i32;
+        let sigma = (blur_q as f64 / 64.0) as f32;
+        let needs_shadow_gpu =
+            be > 0 || sigma > 0.0 || sx != 0 || sy != 0 || ev.clip.is_some() || ev.opacity < 0.9999;
+        if use_vector_fills && needs_shadow_gpu {
+            if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 {
+                continue;
+            }
+            let (segs_arc, stroke_opt) = if has_bord {
+                let reused = rendered_outline_segs
+                    .iter()
+                    .find(|(k, _)| k.1 == bx_q && k.2 == by_q && k.3 == be && k.4 == blur_q)
+                    .map(|(_, v)| v);
+                if let Some((s, r)) = reused
+                    && outline_groups.len() == 1
+                {
+                    (Arc::clone(s), Some(*r))
+                } else {
+                    let bx = bx_q as f32 / 64.0;
+                    let by = by_q as f32 / 64.0;
+                    let Some(radii) = stroke_radii(bx, by) else {
+                        continue;
+                    };
+                    let segs = flatten_bezpath_to_stroke_segments(
+                        &bez,
+                        -(x0 as f32),
+                        -(y0 as f32),
+                        0.15,
+                    );
+                    if segs.is_empty() {
+                        continue;
+                    }
+                    (Arc::new(segs), Some(radii))
+                }
+            } else {
+                let segs = flatten_bezpath_to_segments(&bez, -(x0 as f32), -(y0 as f32), 0.15);
+                if segs.is_empty() {
+                    continue;
+                }
+                (Arc::new(segs), None)
+            };
+            out.push(GpuLayer::Effect(GpuEffectLayer {
+                x: x0,
+                y: y0,
+                w,
+                h,
+                stride: w as usize,
+                alpha: Arc::new(Vec::new()),
+                cutout: None,
+                clip: clip_buf.clone(),
+                source_segments: Some(segs_arc),
+                source_stroke: stroke_opt,
+                color,
+                kind: ImageKind::Shadow,
+                blur_be: be,
+                blur_sigma: sigma,
+                offset_x: sx,
+                offset_y: sy,
+                opacity: ev.opacity,
+                sweep: None,
+            }));
+            continue;
+        }
         let reused = if has_bord {
             rendered_outlines
                 .iter()
@@ -727,8 +873,7 @@ fn rasterize_event_gpu_inner(
             }
             Arc::new(m.take())
         };
-        let sigma = (blur_q as f64 / 64.0) as f32;
-        if be > 0 || sigma > 0.0 || sx != 0 || sy != 0 || ev.clip.is_some() || ev.opacity < 0.9999 {
+        if needs_shadow_gpu {
             emit_effect(
                 out,
                 src_arc,
@@ -748,6 +893,34 @@ fn rasterize_event_gpu_inner(
 
     // 2. Outline layers (1): blur, then subtract raw fill coverage, clip and opacity on GPU.
     let needs_gpu_finalize = ev.clip.is_some() || ev.opacity < 0.9999;
+    for (okey, (segs, radii)) in rendered_outline_segs {
+        let color = okey.0;
+        let (_, _, _, be, blur_q) = okey;
+        if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 {
+            continue;
+        }
+        let sigma = (blur_q as f64 / 64.0) as f32;
+        out.push(GpuLayer::Effect(GpuEffectLayer {
+            x: x0,
+            y: y0,
+            w,
+            h,
+            stride: w as usize,
+            alpha: Arc::new(Vec::new()),
+            cutout: fill_all_buf.clone(),
+            clip: clip_buf.clone(),
+            source_segments: Some(segs),
+            source_stroke: Some(radii),
+            color,
+            kind: ImageKind::Outline,
+            blur_be: be,
+            blur_sigma: sigma,
+            offset_x: 0,
+            offset_y: 0,
+            opacity: ev.opacity,
+            sweep: None,
+        }));
+    }
     for (okey, buf) in rendered_outlines {
         let color = okey.0;
         let (_, _, _, be, blur_q) = okey;
@@ -794,6 +967,7 @@ fn rasterize_event_gpu_inner(
                 cutout: None,
                 clip: clip_buf.clone(),
                 source_segments: Some(Arc::new(segs)),
+                source_stroke: None,
                 color,
                 kind: ImageKind::Character,
                 blur_be: be,
@@ -855,6 +1029,7 @@ fn rasterize_event_gpu_inner(
                     cutout: None,
                     clip: clip_buf.clone(),
                     source_segments: Some(Arc::clone(&segs_arc)),
+                    source_stroke: None,
                     color,
                     kind: ImageKind::Character,
                     blur_be: be,

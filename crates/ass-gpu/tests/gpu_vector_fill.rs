@@ -346,6 +346,56 @@ fn curved_circle_matches_analytic_coverage() {
 }
 
 #[test]
+fn anisotropic_stroke_matches_analytic_ellipse_distance() {
+    with_gpu(|gpu| {
+        let mut rast = VectorFillRasterizer::new(&gpu.device);
+        let (w, h) = (64u32, 48u32);
+        let segs = vec![[16.0f32, 24.0, 48.0, 24.0]]; // Horizontal segment with round caps!
+        let (rx, ry) = (6.0f32, 3.0f32);
+        let tex = rast
+            .rasterize_stroke_to_texture(&gpu.device, &gpu.queue, w, h, &segs, [rx, ry])
+            .expect("anisotropic stroke");
+        let px = read_r8(&gpu.device, &gpu.queue, &tex, w, h);
+
+        let mut sum_abs = 0u64;
+        let mut max_abs = 0u8;
+        for y in 0..h {
+            for x in 0..w {
+                let mut inside = 0u32;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let fx = x as f32 + (sx as f32 + 0.5) * 0.25;
+                        let fy = y as f32 + (sy as f32 + 0.5) * 0.25;
+                        let cx = fx.clamp(16.0, 48.0);
+                        let dx = (fx - cx) / rx;
+                        let dy = (fy - 24.0) / ry;
+                        if dx * dx + dy * dy <= 1.0 {
+                            inside += 1;
+                        }
+                    }
+                }
+                let expected = ((inside as f32 / 16.0) * 255.0).round() as u8;
+                let got = px[(y * w + x) as usize];
+                let d = got.abs_diff(expected);
+                sum_abs += d as u64;
+                max_abs = max_abs.max(d);
+            }
+        }
+        let mean_abs = sum_abs as f64 / (w * h) as f64;
+        eprintln!("anisotropic stroke parity: mean_abs={mean_abs:.4}, max_abs={max_abs}");
+        assert!(mean_abs < 0.05, "mean_abs={mean_abs} too high");
+        assert!(max_abs <= 1, "max_abs={max_abs} too high");
+
+        // Verify horizontal cap extends by rx=6 (x=11..15) and vertical by ry=3 (y=21..26).
+        assert_eq!(px[24 * 64 + 12], 255, "left elliptical cap must be filled");
+        assert_eq!(px[24 * 64 + 52], 255, "right elliptical cap must be filled");
+        assert_eq!(px[24 * 64 + 8], 0, "outside left cap must be empty");
+        assert_eq!(px[19 * 64 + 32], 0, "above stroke must be empty");
+        assert_eq!(px[29 * 64 + 32], 0, "below stroke must be empty");
+    });
+}
+
+#[test]
 fn empty_and_invalid_sizes() {
     with_gpu(|gpu| {
         let mut rast = VectorFillRasterizer::new(&gpu.device);

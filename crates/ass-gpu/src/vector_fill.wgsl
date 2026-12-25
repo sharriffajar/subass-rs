@@ -6,8 +6,10 @@
 struct VectorUniform {
     // x = width, y = height, z = seg_tex_width, w = band_tex_width
     dims: vec4<u32>,
-    // x = band_height (8), y = num_bands, z = 0, w = 0
+    // x = band_height (8), y = num_bands, z = mode (0 = fill, 1 = stroke), w = 0
     band_info: vec4<u32>,
+    // x = rx, y = ry, z = 1/rx, w = 1/ry (unused for fill)
+    stroke: vec4<f32>,
 };
 
 @group(0) @binding(0) var seg_tex: texture_2d<f32>;

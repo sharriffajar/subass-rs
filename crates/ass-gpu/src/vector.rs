@@ -16,6 +16,7 @@ const DATA_TEX_WIDTH: u32 = 256;
 struct VectorUniform {
     dims: [u32; 4],
     band_info: [u32; 4],
+    stroke: [f32; 4],
 }
 
 #[derive(Default)]
@@ -24,10 +25,12 @@ struct VectorSlot {
     band_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
 }
 
-/// Reusable GPU rasterizer that fills flattened closed paths into `R8Unorm` coverage masks.
+/// Reusable GPU rasterizer that fills flattened closed paths and strokes anisotropic
+/// round-cap/round-join outlines into `R8Unorm` coverage masks.
 pub struct VectorFillRasterizer {
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    fill_pipeline: wgpu::RenderPipeline,
+    stroke_pipeline: wgpu::RenderPipeline,
     slots: Vec<VectorSlot>,
     uniform_buffers: Vec<wgpu::Buffer>,
     scratch_segs: Vec<[f32; 4]>,
@@ -35,12 +38,18 @@ pub struct VectorFillRasterizer {
 }
 
 impl VectorFillRasterizer {
-    /// Create a new vector fill rasterizer targeting `R8Unorm` coverage textures.
+    /// Create a new vector fill/stroke rasterizer targeting `R8Unorm` coverage textures.
     pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let fill_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ass-gpu-vector-fill-shader"),
             source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
                 "vector_fill.wgsl"
+            ))),
+        });
+        let stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ass-gpu-vector-stroke-shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+                "vector_stroke.wgsl"
             ))),
         });
 
@@ -88,11 +97,11 @@ impl VectorFillRasterizer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ass-gpu-vector-fill-pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &fill_shader,
                 entry_point: Some("vs_fullscreen"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
@@ -101,8 +110,34 @@ impl VectorFillRasterizer {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &fill_shader,
                 entry_point: Some("fs_fill"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let stroke_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ass-gpu-vector-stroke-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &stroke_shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &stroke_shader,
+                entry_point: Some("fs_stroke"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::R8Unorm,
@@ -116,7 +151,8 @@ impl VectorFillRasterizer {
 
         Self {
             layout,
-            pipeline,
+            fill_pipeline,
+            stroke_pipeline,
             slots: Vec::new(),
             uniform_buffers: Vec::new(),
             scratch_segs: Vec::new(),
@@ -175,6 +211,68 @@ impl VectorFillRasterizer {
         Ok(texture)
     }
 
+    /// Rasterize flattened segments as an anisotropic round-cap/round-join stroke with
+    /// radii `(rx, ry)` into a newly allocated `R8Unorm` texture of size `width x height`.
+    pub fn rasterize_stroke_to_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        segments: &[[f32; 4]],
+        radii: [f32; 2],
+    ) -> Result<wgpu::Texture, GpuCompositeError> {
+        if width == 0 || height == 0 {
+            return Err(GpuCompositeError::InvalidTargetSize { width, height });
+        }
+        let max_dimension = device.limits().max_texture_dimension_2d;
+        if width > max_dimension || height > max_dimension {
+            return Err(GpuCompositeError::TargetTooLarge {
+                width,
+                height,
+                max_dimension,
+            });
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ass-gpu-vector-stroke-output"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ass-gpu-vector-stroke-output-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ass-gpu-vector-stroke-encoder"),
+        });
+        self.record_into_view_slot(
+            device,
+            queue,
+            &mut encoder,
+            0,
+            &view,
+            width,
+            height,
+            segments,
+            Some(radii),
+        )?;
+        queue.submit(Some(encoder.finish()));
+        Ok(texture)
+    }
+
     /// Record a GPU non-zero winding fill pass into an existing `R8Unorm` render target view
     /// using slot `0` (convenience wrapper for single-fill frames).
     #[allow(clippy::too_many_arguments)]
@@ -188,12 +286,22 @@ impl VectorFillRasterizer {
         height: u32,
         segments: &[[f32; 4]],
     ) -> Result<(), GpuCompositeError> {
-        self.record_into_view_slot(device, queue, encoder, 0, target_view, width, height, segments)
+        self.record_into_view_slot(
+            device,
+            queue,
+            encoder,
+            0,
+            target_view,
+            width,
+            height,
+            segments,
+            None,
+        )
     }
 
-    /// Record a GPU non-zero winding fill pass using a dedicated per-`slot_index` resource set
-    /// so multiple vector fills inside a single submitted command encoder do not overwrite each
-    /// other's `queue.write_texture` / `queue.write_buffer` uploads.
+    /// Record a GPU fill or anisotropic stroke pass using a dedicated per-`slot_index`
+    /// resource set so multiple vector passes inside a single submitted command encoder
+    /// do not overwrite each other's `queue.write_texture` / `queue.write_buffer` uploads.
     #[allow(clippy::too_many_arguments)]
     pub fn record_into_view_slot(
         &mut self,
@@ -205,6 +313,7 @@ impl VectorFillRasterizer {
         width: u32,
         height: u32,
         segments: &[[f32; 4]],
+        stroke_radii: Option<[f32; 2]>,
     ) -> Result<(), GpuCompositeError> {
         if width == 0 || height == 0 {
             return Err(GpuCompositeError::InvalidTargetSize { width, height });
@@ -213,17 +322,25 @@ impl VectorFillRasterizer {
         let max_dim = device.limits().max_texture_dimension_2d;
         let seg_tw = DATA_TEX_WIDTH.min(max_dim).max(1);
         let band_tw = DATA_TEX_WIDTH.min(max_dim).max(1);
+        let is_stroke = stroke_radii.is_some();
+        let (rx, ry) = stroke_radii
+            .map(|[x, y]| (x.max(1e-4), y.max(1e-4)))
+            .unwrap_or((0.0, 0.0));
 
-        // Bin segments into 8-px horizontal bands.
+        // Bin segments into 8-px horizontal bands (expanding vertically by ±ry for strokes).
         let mut counts = vec![0usize; num_bands as usize];
         for seg in segments {
-            let ymin = seg[1].min(seg[3]);
-            let ymax = seg[1].max(seg[3]);
-            if ymax <= 0.0 || ymin >= height as f32 || (seg[3] - seg[1]).abs() < 1e-6 {
+            let ymin = seg[1].min(seg[3]) - ry;
+            let ymax = seg[1].max(seg[3]) + ry;
+            if ymax <= 0.0 || ymin >= height as f32 {
+                continue;
+            }
+            if !is_stroke && (seg[3] - seg[1]).abs() < 1e-6 {
                 continue;
             }
             let b0 = (ymin.max(0.0) / BAND_HEIGHT as f32).floor() as usize;
-            let b1 = ((ymax.min(height as f32 - f32::EPSILON)) / BAND_HEIGHT as f32).floor() as usize;
+            let b1 =
+                ((ymax.min(height as f32 - f32::EPSILON)) / BAND_HEIGHT as f32).floor() as usize;
             let b0 = b0.min(num_bands as usize - 1);
             let b1 = b1.min(num_bands as usize - 1);
             for c in &mut counts[b0..=b1] {
@@ -236,7 +353,8 @@ impl VectorFillRasterizer {
         self.scratch_bands.reserve(num_bands as usize);
         let mut cursors = Vec::with_capacity(num_bands as usize);
         for &cnt in &counts {
-            self.scratch_bands.push([total_binned as f32, cnt as f32, 0.0, 0.0]);
+            self.scratch_bands
+                .push([total_binned as f32, cnt as f32, 0.0, 0.0]);
             cursors.push(total_binned);
             total_binned += cnt;
         }
@@ -245,9 +363,12 @@ impl VectorFillRasterizer {
         self.scratch_segs.resize(total_binned.max(1), [0.0; 4]);
         if total_binned > 0 {
             for seg in segments {
-                let ymin = seg[1].min(seg[3]);
-                let ymax = seg[1].max(seg[3]);
-                if ymax <= 0.0 || ymin >= height as f32 || (seg[3] - seg[1]).abs() < 1e-6 {
+                let ymin = seg[1].min(seg[3]) - ry;
+                let ymax = seg[1].max(seg[3]) + ry;
+                if ymax <= 0.0 || ymin >= height as f32 {
+                    continue;
+                }
+                if !is_stroke && (seg[3] - seg[1]).abs() < 1e-6 {
                     continue;
                 }
                 let b0 = (ymin.max(0.0) / BAND_HEIGHT as f32).floor() as usize;
@@ -326,9 +447,15 @@ impl VectorFillRasterizer {
             &self.scratch_bands,
         );
 
+        let stroke_vec = if is_stroke {
+            [rx, ry, 1.0 / rx, 1.0 / ry]
+        } else {
+            [0.0; 4]
+        };
         let uniform = VectorUniform {
             dims: [width, height, seg_tw, band_tw],
-            band_info: [BAND_HEIGHT, num_bands, 0, 0],
+            band_info: [BAND_HEIGHT, num_bands, u32::from(is_stroke), 0],
+            stroke: stroke_vec,
         };
         queue.write_buffer(uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
@@ -371,7 +498,11 @@ impl VectorFillRasterizer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if is_stroke {
+            &self.stroke_pipeline
+        } else {
+            &self.fill_pipeline
+        });
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
         Ok(())

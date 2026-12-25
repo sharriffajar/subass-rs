@@ -491,6 +491,7 @@ impl EffectEngine {
                 w,
                 h,
                 segs,
+                layer.source_stroke,
             );
         } else {
             write_r8_into(

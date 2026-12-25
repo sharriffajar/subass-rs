@@ -68,6 +68,22 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **GPU anisotropic stroke rasterizer + `vector_bench` (`ass-gpu` milestone 5b):**
+  `ass-core` adds `flatten_bezpath_to_stroke_segments` (retaining horizontal
+  segments) and `GpuEffectLayer::source_stroke: Option<[f32; 2]>`, wiring
+  outlines and shadows in `render_gpu_frame_vector` to GPU stroke/fill passes.
+  `ass-gpu` adds `vector_stroke.wgsl` (8-px row binning expanded by `±ry`,
+  4×4 = 16-sample bitmask with early-exit, exact elliptical scaled-space
+  distance `<= 1.0` matching `stroke_path_anisotropic`) and
+  `examples/vector_bench.rs`. Verified on real **Vulkan Tesla T4 (NVIDIA,
+  driver `580.82.7.0`)** with `ASS_GPU_REQUIRE_DEVICE=1`: 6/6 unit + 14/14
+  `gpu_composite` + 6/6 `gpu_vector_fill` (`anisotropic_stroke` `mean_abs=0.0000,
+  max_abs=0`) + 1 doctest passed. Release `vector_bench` uncached end-to-end
+  medians (CPU / M4 / `vec` with CPU prep): `blur_1080p` `9.59 / 5.47 (4.65) /
+  4.16 (2.75) ms`, `shadow_1080p` `15.71 / 13.40 (12.03) / 8.12 (5.68) ms`,
+  `heavy_1080p` `17.09 / 5.32 (4.28) / 4.56 (2.07) ms`, `layered_1080p`
+  `28.34 / 11.71 (10.11) / 12.86 (4.16) ms`, `heavy_4k`
+  `58.54 / 9.22 (6.60) / 12.20 (3.45) ms`.
 - **GPU M4 upload & `aux` deduplication optimization:** `GpuEffectLayer`
   now stores `alpha`, `cutout`, and `clip` in `Arc<Vec<u8>>` to eliminate
   per-layer CPU copies when shared across shadow/outline/sweep layers;
