@@ -18,6 +18,7 @@ struct BlurUniform {
 struct FinalizeUniform {
     shift_flags: [i32; 4],
     opacity_scale: [f32; 4],
+    sweep: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +151,44 @@ fn align_up_u32(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
 }
 
+struct SlotTexture {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Reusable per-effect GPU resources.
+///
+/// A slot is exclusive to one effect within a frame (uploads happen before the
+/// command buffer is submitted), and is reused by the same effect index on later
+/// frames. Intermediate bind groups are invalidated only when sizes, auxiliary
+/// inputs, operation count, or the uniform buffer backing them change.
+#[derive(Default)]
+struct EffectSlot {
+    source: Option<SlotTexture>,
+    aux: Option<SlotTexture>,
+    ping_a: Option<SlotTexture>,
+    ping_b: Option<SlotTexture>,
+    final_tex: Option<SlotTexture>,
+    composite_bind_group: Option<wgpu::BindGroup>,
+    uniform_buffer: Option<wgpu::Buffer>,
+    uniform_capacity: u64,
+    blur_bind_groups: Vec<wgpu::BindGroup>,
+    blur_bind_len: Option<usize>,
+    finalize_bind_group: Option<wgpu::BindGroup>,
+    finalize_bind_key: Option<(usize, bool)>,
+}
+
+impl EffectSlot {
+    fn invalidate_intermediate_bind_groups(&mut self) {
+        self.blur_bind_groups.clear();
+        self.blur_bind_len = None;
+        self.finalize_bind_group = None;
+        self.finalize_bind_key = None;
+    }
+}
+
 pub(crate) struct EffectEngine {
     blur_layout: wgpu::BindGroupLayout,
     blur_gauss_pipeline: wgpu::RenderPipeline,
@@ -158,16 +197,11 @@ pub(crate) struct EffectEngine {
     finalize_layout: wgpu::BindGroupLayout,
     finalize_pipeline: wgpu::RenderPipeline,
     dummy_aux_view: wgpu::TextureView,
-}
-
-pub(crate) struct EffectOutput {
-    pub(crate) composite_bind_group: wgpu::BindGroup,
-    #[allow(dead_code)]
-    keepalive_views: Vec<wgpu::TextureView>,
-    #[allow(dead_code)]
-    keepalive_bind_groups: Vec<wgpu::BindGroup>,
-    #[allow(dead_code)]
-    keepalive_buffers: Vec<wgpu::Buffer>,
+    uniform_align: u64,
+    slots: Vec<EffectSlot>,
+    scratch_r8: Vec<u8>,
+    scratch_aux: Vec<u8>,
+    scratch_uniform: Vec<u8>,
 }
 
 impl EffectEngine {
@@ -351,69 +385,169 @@ impl EffectEngine {
             finalize_layout,
             finalize_pipeline,
             dummy_aux_view,
+            uniform_align: u64::from(device.limits().min_uniform_buffer_offset_alignment.max(1)),
+            slots: Vec::new(),
+            scratch_r8: Vec::new(),
+            scratch_aux: Vec::new(),
+            scratch_uniform: Vec::new(),
         }
+    }
+
+    pub(crate) fn composite_bind_group(&self, slot_index: usize) -> &wgpu::BindGroup {
+        self.slots[slot_index]
+            .composite_bind_group
+            .as_ref()
+            .expect("effect slot has been processed")
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn process(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         composite_layout: &wgpu::BindGroupLayout,
         composite_sampler: &wgpu::Sampler,
+        slot_index: usize,
         layer: &GpuEffectLayer,
-    ) -> EffectOutput {
+    ) {
+        let EffectEngine {
+            blur_layout,
+            blur_gauss_pipeline,
+            blur_box_pipeline,
+            blur_be_pipeline,
+            finalize_layout,
+            finalize_pipeline,
+            dummy_aux_view,
+            uniform_align,
+            slots,
+            scratch_r8,
+            scratch_aux,
+            scratch_uniform,
+        } = self;
         let w = layer.w;
         let h = layer.h;
         let ops = plan_blur_ops(layer.blur_be, layer.blur_sigma);
+        let has_cutout = layer.cutout.is_some();
+        let has_clip = layer.clip.is_some();
+        let has_aux = has_cutout || has_clip;
 
-        let source_tex = create_effect_texture(
+        while slots.len() <= slot_index {
+            slots.push(EffectSlot::default());
+        }
+        let slot = &mut slots[slot_index];
+
+        let mut intermediates_changed = false;
+        intermediates_changed |= ensure_slot_texture(
             device,
+            &mut slot.source,
             "ass-gpu-effect-source",
             w,
             h,
             wgpu::TextureFormat::R8Unorm,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         );
-        let source_view =
-            source_tex.create_view(&composite_view_desc("ass-gpu-effect-source-view"));
-        write_r8(queue, &source_tex, layer);
+        write_r8_into(
+            queue,
+            scratch_r8,
+            &slot.source.as_ref().expect("source texture").texture,
+            layer,
+        );
 
-        let has_cutout = layer.cutout.is_some();
-        let has_clip = layer.clip.is_some();
-        let aux_view = if has_cutout || has_clip {
-            let aux_tex = create_effect_texture(
+        if has_aux {
+            intermediates_changed |= ensure_slot_texture(
                 device,
+                &mut slot.aux,
                 "ass-gpu-effect-aux",
                 w,
                 h,
                 wgpu::TextureFormat::Rg8Unorm,
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             );
-            write_aux(queue, &aux_tex, layer);
-            Some(aux_tex.create_view(&composite_view_desc("ass-gpu-effect-aux-view")))
-        } else {
-            None
-        };
+            write_aux_into(
+                queue,
+                scratch_aux,
+                &slot.aux.as_ref().expect("aux texture").texture,
+                layer,
+            );
+        }
 
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(1) as u64;
-        let uniform_stride = align_up_u64(std::mem::size_of::<BlurUniform>() as u64, align);
+        if !ops.is_empty() {
+            intermediates_changed |= ensure_slot_texture(
+                device,
+                &mut slot.ping_a,
+                "ass-gpu-effect-ping-a",
+                w,
+                h,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            intermediates_changed |= ensure_slot_texture(
+                device,
+                &mut slot.ping_b,
+                "ass-gpu-effect-ping-b",
+                w,
+                h,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+        }
+
+        let uniform_stride =
+            align_up_u64(std::mem::size_of::<BlurUniform>() as u64, *uniform_align);
         let uniform_size = uniform_stride * (ops.len() as u64 + 1);
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ass-gpu-effect-uniforms"),
-            size: uniform_size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut uniform_data = vec![0u8; uniform_size as usize];
+        intermediates_changed |= ensure_uniform_buffer(device, slot, uniform_size);
+        if intermediates_changed {
+            slot.invalidate_intermediate_bind_groups();
+        }
+
+        let final_recreated = ensure_slot_texture(
+            device,
+            &mut slot.final_tex,
+            "ass-gpu-effect-final",
+            w,
+            h,
+            wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        if final_recreated || slot.composite_bind_group.is_none() {
+            let final_view = &slot.final_tex.as_ref().expect("final texture").view;
+            slot.composite_bind_group =
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ass-gpu-effect-composite-bind-group"),
+                    layout: composite_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(final_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(composite_sampler),
+                        },
+                    ],
+                }));
+        }
+
+        scratch_uniform.clear();
+        scratch_uniform.resize(uniform_size as usize, 0);
         for (index, &op) in ops.iter().enumerate() {
             let uniform = blur_uniform(op, index == 0);
             let offset = index as u64 * uniform_stride;
             let bytes = bytemuck::bytes_of(&uniform);
-            uniform_data[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+            scratch_uniform[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
         }
-        let flags = i32::from(has_cutout) | (i32::from(has_clip) << 1);
+        let sweep = layer.sweep;
+        let mut flags = i32::from(has_cutout) | (i32::from(has_clip) << 1);
+        if let Some(sweep) = sweep {
+            flags |= 4;
+            if sweep.rtl {
+                flags |= 8;
+            }
+            if sweep.primary {
+                flags |= 16;
+            }
+        }
         let finalize_uniform = FinalizeUniform {
             shift_flags: [layer.offset_x, layer.offset_y, flags, 0],
             opacity_scale: [
@@ -422,165 +556,129 @@ impl EffectEngine {
                 0.0,
                 0.0,
             ],
+            sweep: [sweep.map_or(0.0, |s| s.split_x), layer.x as f32, 0.0, 0.0],
         };
         {
             let offset = ops.len() as u64 * uniform_stride;
             let bytes = bytemuck::bytes_of(&finalize_uniform);
-            uniform_data[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+            scratch_uniform[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
         }
-        queue.write_buffer(&uniform_buffer, 0, &uniform_data);
+        {
+            let uniform_buffer = slot.uniform_buffer.as_ref().expect("uniform buffer");
+            queue.write_buffer(uniform_buffer, 0, &scratch_uniform[..uniform_size as usize]);
+        }
 
-        let mut ping_a_view = None;
-        let mut ping_b_view = None;
-        let mut blur_bind_groups = Vec::with_capacity(ops.len());
-        if !ops.is_empty() {
-            let a = create_effect_texture(
-                device,
-                "ass-gpu-effect-ping-a",
-                w,
-                h,
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            );
-            let b = create_effect_texture(
-                device,
-                "ass-gpu-effect-ping-b",
-                w,
-                h,
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            );
-            let a_view = a.create_view(&composite_view_desc("ass-gpu-effect-ping-a-view"));
-            let b_view = b.create_view(&composite_view_desc("ass-gpu-effect-ping-b-view"));
-            let blur_size = wgpu::BufferSize::new(std::mem::size_of::<BlurUniform>() as u64);
-            for (index, &op) in ops.iter().enumerate() {
-                let input_view: &wgpu::TextureView = if index == 0 {
-                    &source_view
-                } else if index % 2 == 1 {
-                    &a_view
-                } else {
-                    &b_view
-                };
-                let target_view: &wgpu::TextureView =
-                    if index % 2 == 0 { &a_view } else { &b_view };
-                let pipeline = match op {
-                    BlurOp::Be { .. } => &self.blur_be_pipeline,
-                    BlurOp::Gauss { .. } => &self.blur_gauss_pipeline,
-                    BlurOp::Box { .. } => &self.blur_box_pipeline,
-                };
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ass-gpu-effect-blur-bind-group"),
-                    layout: &self.blur_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(input_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &uniform_buffer,
-                                offset: index as u64 * uniform_stride,
-                                size: blur_size,
-                            }),
-                        },
-                    ],
-                });
-                record_fullscreen_pass(
-                    encoder,
-                    "ass-gpu-effect-blur-pass",
-                    target_view,
-                    pipeline,
-                    &bind_group,
-                );
-                blur_bind_groups.push(bind_group);
+        if slot.blur_bind_len != Some(ops.len()) {
+            slot.blur_bind_groups.clear();
+            if !ops.is_empty() {
+                let source_view = &slot.source.as_ref().expect("source texture").view;
+                let a_view = &slot.ping_a.as_ref().expect("ping a texture").view;
+                let b_view = &slot.ping_b.as_ref().expect("ping b texture").view;
+                let uniform_buffer = slot.uniform_buffer.as_ref().expect("uniform buffer");
+                let blur_size = wgpu::BufferSize::new(std::mem::size_of::<BlurUniform>() as u64);
+                for index in 0..ops.len() {
+                    let input_view: &wgpu::TextureView = if index == 0 {
+                        source_view
+                    } else if index % 2 == 1 {
+                        a_view
+                    } else {
+                        b_view
+                    };
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ass-gpu-effect-blur-bind-group"),
+                        layout: blur_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(input_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: uniform_buffer,
+                                    offset: index as u64 * uniform_stride,
+                                    size: blur_size,
+                                }),
+                            },
+                        ],
+                    });
+                    slot.blur_bind_groups.push(bind_group);
+                }
             }
-            drop(a);
-            drop(b);
-            ping_a_view = Some(a_view);
-            ping_b_view = Some(b_view);
+            slot.blur_bind_len = Some(ops.len());
         }
 
-        let final_source_view: &wgpu::TextureView = if ops.is_empty() {
-            &source_view
-        } else if ops.len() % 2 == 1 {
-            ping_a_view.as_ref().expect("ping a exists")
-        } else {
-            ping_b_view.as_ref().expect("ping b exists")
-        };
-        let aux_binding: &wgpu::TextureView = aux_view.as_ref().unwrap_or(&self.dummy_aux_view);
-        let final_tex = create_effect_texture(
-            device,
-            "ass-gpu-effect-final",
-            w,
-            h,
-            wgpu::TextureFormat::R8Unorm,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let final_view = final_tex.create_view(&composite_view_desc("ass-gpu-effect-final-view"));
-        let finalize_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ass-gpu-effect-finalize-bind-group"),
-            layout: &self.finalize_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(final_source_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(aux_binding),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniform_buffer,
-                        offset: ops.len() as u64 * uniform_stride,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<FinalizeUniform>() as u64),
-                    }),
-                },
-            ],
-        });
+        for (index, &op) in ops.iter().enumerate() {
+            let a_view = &slot.ping_a.as_ref().expect("ping a texture").view;
+            let b_view = &slot.ping_b.as_ref().expect("ping b texture").view;
+            let target_view = if index % 2 == 0 { a_view } else { b_view };
+            let pipeline = match op {
+                BlurOp::Be { .. } => &*blur_be_pipeline,
+                BlurOp::Gauss { .. } => &*blur_gauss_pipeline,
+                BlurOp::Box { .. } => &*blur_box_pipeline,
+            };
+            record_fullscreen_pass(
+                encoder,
+                "ass-gpu-effect-blur-pass",
+                target_view,
+                pipeline,
+                &slot.blur_bind_groups[index],
+            );
+        }
+
+        let finalize_key = (ops.len(), has_aux);
+        if slot.finalize_bind_key != Some(finalize_key) || slot.finalize_bind_group.is_none() {
+            let source_view = &slot.source.as_ref().expect("source texture").view;
+            let final_source_view: &wgpu::TextureView = if ops.is_empty() {
+                source_view
+            } else if ops.len() % 2 == 1 {
+                &slot.ping_a.as_ref().expect("ping a texture").view
+            } else {
+                &slot.ping_b.as_ref().expect("ping b texture").view
+            };
+            let aux_binding: &wgpu::TextureView = if has_aux {
+                &slot.aux.as_ref().expect("aux texture").view
+            } else {
+                dummy_aux_view
+            };
+            let uniform_buffer = slot.uniform_buffer.as_ref().expect("uniform buffer");
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ass-gpu-effect-finalize-bind-group"),
+                layout: finalize_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(final_source_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(aux_binding),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: uniform_buffer,
+                            offset: ops.len() as u64 * uniform_stride,
+                            size: wgpu::BufferSize::new(
+                                std::mem::size_of::<FinalizeUniform>() as u64
+                            ),
+                        }),
+                    },
+                ],
+            });
+            slot.finalize_bind_group = Some(bind_group);
+            slot.finalize_bind_key = Some(finalize_key);
+        }
+        let final_view = &slot.final_tex.as_ref().expect("final texture").view;
         record_fullscreen_pass(
             encoder,
             "ass-gpu-effect-finalize-pass",
-            &final_view,
-            &self.finalize_pipeline,
-            &finalize_bind_group,
+            final_view,
+            finalize_pipeline,
+            slot.finalize_bind_group
+                .as_ref()
+                .expect("finalize bind group"),
         );
-
-        let composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ass-gpu-effect-composite-bind-group"),
-            layout: composite_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&final_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(composite_sampler),
-                },
-            ],
-        });
-
-        let mut keepalive_views = vec![source_view, final_view];
-        if let Some(view) = aux_view {
-            keepalive_views.push(view);
-        }
-        if let Some(view) = ping_a_view {
-            keepalive_views.push(view);
-        }
-        if let Some(view) = ping_b_view {
-            keepalive_views.push(view);
-        }
-        let mut keepalive_bind_groups = blur_bind_groups;
-        keepalive_bind_groups.push(finalize_bind_group);
-        EffectOutput {
-            composite_bind_group,
-            keepalive_views,
-            keepalive_bind_groups,
-            keepalive_buffers: vec![uniform_buffer],
-        }
     }
 }
 
@@ -645,9 +743,61 @@ fn record_fullscreen_pass(
     pass.draw(0..3, 0..1);
 }
 
-fn write_r8(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: &GpuEffectLayer) {
+fn ensure_slot_texture(
+    device: &wgpu::Device,
+    slot: &mut Option<SlotTexture>,
+    label: &'static str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> bool {
+    if let Some(existing) = slot.as_ref()
+        && existing.width == width
+        && existing.height == height
+    {
+        return false;
+    }
+    let texture = create_effect_texture(device, label, width, height, format, usage);
+    let view = texture.create_view(&composite_view_desc(label));
+    *slot = Some(SlotTexture {
+        width,
+        height,
+        texture,
+        view,
+    });
+    true
+}
+
+fn ensure_uniform_buffer(device: &wgpu::Device, slot: &mut EffectSlot, needed: u64) -> bool {
+    if slot.uniform_buffer.is_some() && slot.uniform_capacity >= needed {
+        return false;
+    }
+    let capacity = needed
+        .checked_next_power_of_two()
+        .unwrap_or(needed)
+        .max(256);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ass-gpu-effect-uniforms"),
+        size: capacity,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    slot.uniform_buffer = Some(buffer);
+    slot.uniform_capacity = capacity;
+    true
+}
+
+fn write_r8_into(
+    queue: &wgpu::Queue,
+    data: &mut Vec<u8>,
+    texture: &wgpu::Texture,
+    layer: &GpuEffectLayer,
+) {
     let padded_width = align_up_u32(layer.w, super::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let mut data = vec![0u8; padded_width as usize * layer.h as usize];
+    let total = padded_width as usize * layer.h as usize;
+    data.clear();
+    data.resize(total, 0);
     let src_width = layer.w as usize;
     for row in 0..layer.h as usize {
         let src = row * layer.stride;
@@ -661,7 +811,7 @@ fn write_r8(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: &GpuEffectLayer
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &data,
+        data,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded_width),
@@ -675,10 +825,17 @@ fn write_r8(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: &GpuEffectLayer
     );
 }
 
-fn write_aux(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: &GpuEffectLayer) {
+fn write_aux_into(
+    queue: &wgpu::Queue,
+    data: &mut Vec<u8>,
+    texture: &wgpu::Texture,
+    layer: &GpuEffectLayer,
+) {
     let row_bytes = layer.w * 2;
     let padded_bytes = align_up_u32(row_bytes, super::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let mut data = vec![0u8; padded_bytes as usize * layer.h as usize];
+    let total = padded_bytes as usize * layer.h as usize;
+    data.clear();
+    data.resize(total, 0);
     for row in 0..layer.h as usize {
         let src_row = row * layer.stride;
         let dst_row = row * padded_bytes as usize;
@@ -696,7 +853,7 @@ fn write_aux(queue: &wgpu::Queue, texture: &wgpu::Texture, layer: &GpuEffectLaye
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &data,
+        data,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(padded_bytes),

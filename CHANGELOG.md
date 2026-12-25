@@ -5,8 +5,9 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 Post-`0.1.0` roadmap items #4–#9 plus the optional GPU compositing/texture
-export and deferred blur/shadow effect milestones. The workspace version remains
-`0.1.0`; no version bump, tag, or release is included in this change set.
+export and deferred blur/shadow/line-box/karaoke effect milestones. The workspace
+version remains `0.1.0`; no version bump, tag, or release is included in this
+change set.
 
 ### Added
 
@@ -26,8 +27,17 @@ export and deferred blur/shadow effect milestones. The workspace version remains
   parity. `ass-gpu` applies separable binomial `\be`, Gaussian/box `\blur`,
   shadow shift, cutout, clip, and opacity in render passes (`blur.wgsl` /
   `finalize.wgsl` with `Rgba16Float` ping-pong intermediates), then composites
-  premultiplied. Line boxes (`BorderStyle = 3`) and partially swept karaoke
-  with blur still finalize on CPU. Includes the `effect_bench` example.
+  premultiplied. Includes the `effect_bench` example.
+- **GPU line boxes, karaoke sweep, and resource pooling (`ass-gpu` milestone 3):**
+  `BorderStyle = 3` line boxes (opaque box and shadow) are emitted as deferred
+  `GpuEffectLayer` raw-rectangle masks with blur, shadow offset, clip, and
+  opacity applied on the GPU. Partially swept karaoke (`\kf`/`\K`) keeps the
+  sweep split on the GPU via `GpuSweep` metadata after blur (LTR/RTL,
+  primary/secondary) in both cached and general event paths. `EffectEngine`
+  now pools reusable per-effect slots across frames and sizes (source/aux/
+  ping-pong/final textures, growable uniform buffer, blur/finalize/composite
+  bind groups, and upload scratch buffers), invalidating intermediate bind
+  groups only when resources or operation counts change.
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
@@ -88,7 +98,7 @@ export and deferred blur/shadow effect milestones. The workspace version remains
   `SSIM_RGB 0.9738`, maximum `bbox_delta_px 1`. Typesetting: minimum
   `SSIM_RGB 0.9573`, maximum `bbox_delta_px 2`.
 - **Tests:** `ass-core` 40 tests, `ass-capi` 6 tests, `ass-gpu` 6 unit tests +
-  10 GPU integration tests + 1 doctest, and `abi_layout` 1 test; all pass.
+  14 GPU integration tests + 1 doctest, and `abi_layout` 1 test; all pass.
   Clippy `-D warnings` and rustfmt checks on touched files are clean, including
   `ass-diff-test --all-targets`.
 - **GPU compositing (Vulkan Tesla T4 via Colab, release, composite + wait):**
@@ -104,13 +114,25 @@ export and deferred blur/shadow effect milestones. The workspace version remains
   with max delta ≤ 2 bytes (`12_blur_be_large_sigma` and
   `90_shadow_neg_alpha` max delta 1); synthetic `\be`/Gaussian/box blur, shadow
   offset, cutout, clip, and opacity tests pass with max delta ≤ 2 (`\be` delta
-  0), along with effect buffer validation errors. `effect_bench` release T4
+  0), along with effect buffer validation errors.
+- **GPU milestone 3 (Vulkan Tesla T4 via Colab and local GL llvmpipe):**
+  line-box fixtures `03_bord_shad_box3`, `59_borderstyle3_multiline`,
+  `98_border_box_scale` (two timestamps), and a synthetic blurred/be/shadow-
+  offset/clipped line box match the CPU reference with max delta ≤ 2
+  (`59`/`98` delta 0); 7 karaoke sweep timestamps across
+  `16_heavy_typeset_combo`, `100_heavy_layered_combo`,
+  `14_karaoke_k_kf_rtl`, `55_karaoke_variants`, and `79_karaoke_colors` (both
+  cached and uncached GPU renderers) emit GPU sweep effect layers and match the
+  CPU reference with max delta ≤ 2. Synthetic sweep pairs, effect-pool reuse
+  across changing sizes/operation counts/aux inputs, and two queued frames
+  reusing the same slots all pass with max delta ≤ 2. `effect_bench` release T4
   uncached end-to-end median (CPU frame + naive composite vs GPU
   `render_gpu_frame` + effect pipeline + composite, including wait):
-  blur 1080p `9.43 → 5.60 ms`, shadow 1080p `14.02 → 8.46 ms`, heavy 1080p
-  `16.55 → 5.48 ms`, layered 1080p `26.30 → 11.42 ms`, heavy 4K
-  `57.63 → 9.35 ms`; composite-only GPU median `1.009 / 0.733 / 1.124 / 1.786
-  / 2.725 ms`.
+  blur 1080p `9.19 → 5.04 ms`, shadow 1080p `13.00 → 8.33 ms`, heavy 1080p
+  `16.70 → 4.90 ms`, layered 1080p `24.71 → 10.71 ms`, heavy 4K
+  `57.83 → 8.88 ms` (GPU totals improved from milestone 2: `5.60→5.04`,
+  `8.46→8.33`, `5.48→4.90`, `11.42→10.71`, `9.35→8.88 ms`);
+  composite-only GPU median `0.880 / 0.435 / 1.047 / 1.588 / 2.639 ms`.
 - **Fuzzing:** bounded ASan campaigns with `-rss_limit_mb=512 -timeout=10`:
   `fuzz_render` 5,095 executions in 181 s (peak RSS 467 MiB), `fuzz_capi` 3,761
   executions in 181 s (peak RSS 456 MiB), and `fuzz_parse` 22,911 executions in

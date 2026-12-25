@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 pub use fonts::{FontId, Library};
 pub use parser::{EventData, ParsedTrack, ScriptInfo, StyleData, TrackPriv};
-pub use raster::gpu::{GpuEffectLayer, GpuLayer};
+pub use raster::gpu::{GpuEffectLayer, GpuLayer, GpuSweep};
 
 /// Configuration for creating a [`Library`] font store.
 #[derive(Debug, Clone)]
@@ -252,8 +252,9 @@ impl Renderer {
     /// Events without blur/shadow reuse the regular glyph/event caches and yield
     /// [`GpuLayer::Image`] layers. Events with `\be`, `\blur`, or `\shad` yield
     /// [`GpuLayer::Effect`] layers whose blur/shadow/clip/opacity are applied by
-    /// `ass-gpu`. Line boxes (BorderStyle = 3) and partially swept karaoke with blur
-    /// remain finalized on CPU.
+    /// `ass-gpu`. `BorderStyle = 3` line-box masks and partially swept karaoke
+    /// (`\kf`/`\K`) are also emitted as effect layers; blur and sweep splitting run on
+    /// the GPU.
     pub fn render_gpu_frame(
         &mut self,
         lib: &Library,

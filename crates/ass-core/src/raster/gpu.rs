@@ -17,17 +17,27 @@ use crate::{ImageKind, RenderConfig, RenderedImage};
 
 use super::{
     EventGeometry, GlyphCacheBuild, GlyphCacheLayout, OutlineKey, alloc_mask, alloc_zero_vec,
-    apply_blur_pair, build_glyph_cache_layout, can_use_glyph_cache, collect_event_geometry,
-    emit_cached_sweeps, finalize_and_emit, kurbo_to_tiny_skia, rasterize_line_boxes,
-    stroke_path_anisotropic,
+    build_glyph_cache_layout, can_use_glyph_cache, collect_event_geometry, finalize_and_emit,
+    kurbo_to_tiny_skia, stroke_path_anisotropic,
 };
+
+/// Karaoke sweep split applied after blur and before clip/opacity on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuSweep {
+    /// Frame-space x coordinate of the sweep boundary.
+    pub split_x: f32,
+    /// Right-to-left sweep (`true`) or left-to-right (`false`).
+    pub rtl: bool,
+    /// Emit the lit primary side (`true`) or the unlit secondary remainder (`false`).
+    pub primary: bool,
+}
 
 /// Raw CPU-rasterized alpha layer with blur/shadow/clip/opacity deferred to the GPU.
 ///
 /// `alpha` covers `[x, x + w) x [y, y + h)` at one byte per pixel with `stride` bytes per
 /// row. `cutout` (outline fill subtraction) and `clip` (event `\clip`/`\iclip` coverage)
-/// use the same canvas dimensions and stride. Blur is applied before shadow translation and
-/// before cutout/clip/opacity, matching the CPU rasterizer's order.
+/// use the same canvas dimensions and stride. Blur is applied before optional sweep split,
+/// shadow translation, and cutout/clip/opacity, matching the CPU rasterizer's order.
 #[derive(Debug, Clone)]
 pub struct GpuEffectLayer {
     pub x: i32,
@@ -48,6 +58,8 @@ pub struct GpuEffectLayer {
     pub offset_x: i32,
     pub offset_y: i32,
     pub opacity: f32,
+    /// Optional karaoke sweep split (`\kf`/`\K`) applied after blur.
+    pub sweep: Option<GpuSweep>,
 }
 
 /// One layer in a GPU-rendered frame, preserving CPU emission order.
@@ -83,11 +95,14 @@ fn drawing_has_effects(d: &PositionedDrawing) -> bool {
         && (d.shadow_color & 0xFF) < 0xFF
 }
 
-/// Returns whether an event has glyph/drawing blur or shadow work worth deferring to the GPU.
+/// Returns whether an event has GPU effect work worth deferring to `ass-gpu`.
 ///
-/// BorderStyle = 3 line boxes are currently finalized on CPU inside the GPU raster path.
+/// This includes glyph/drawing blur or shadows as well as `BorderStyle = 3` line boxes,
+/// whose opaque box and shadow masks are emitted as deferred effect layers.
 pub fn event_has_gpu_effects(ev: &PositionedEvent) -> bool {
-    ev.glyphs.iter().any(glyph_has_effects) || ev.drawings.iter().any(drawing_has_effects)
+    !ev.line_boxes.is_empty()
+        || ev.glyphs.iter().any(glyph_has_effects)
+        || ev.drawings.iter().any(drawing_has_effects)
 }
 
 fn rasterize_cached_glyph_event_gpu(
@@ -160,6 +175,7 @@ fn rasterize_cached_glyph_event_gpu(
             offset_x: sx,
             offset_y: sy,
             opacity: ev.opacity,
+            sweep: None,
         }));
     }
 
@@ -245,10 +261,171 @@ fn rasterize_cached_glyph_event_gpu(
         }
     }
 
-    // 4. Partially swept karaoke (\kf/\K) stays CPU-finalized.
-    let mut sweep_images = Vec::new();
-    if emit_cached_sweeps(layout, ev, cfg, &mut sweep_images) {
-        out.extend(sweep_images.into_iter().map(GpuLayer::Image));
+    // 4. Partially swept karaoke (\kf/\K) dual-color fills split on the GPU.
+    for item in &layout.sweep_groups {
+        let Some(base) = layout.compose(&item.glyphs, false) else {
+            return;
+        };
+        emit_sweep_pair_gpu(
+            out,
+            x0,
+            y0,
+            w,
+            h,
+            &base,
+            clip_buf.as_ref(),
+            item.secondary,
+            item.primary,
+            0,
+            0.0,
+            item.split_x,
+            item.rtl,
+            ev.opacity,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_sweep_pair_gpu(
+    out: &mut Vec<GpuLayer>,
+    x0: i32,
+    y0: i32,
+    w: u32,
+    h: u32,
+    base_alpha: &[u8],
+    clip: Option<&Vec<u8>>,
+    secondary: u32,
+    primary: u32,
+    blur_be: i32,
+    blur_sigma: f32,
+    split_x: f32,
+    rtl: bool,
+    opacity: f32,
+) {
+    if w == 0 || h == 0 || opacity <= 0.0 || !base_alpha.iter().any(|&a| a > 0) {
+        return;
+    }
+    let clip_buf = clip.cloned();
+    let be = blur_be.clamp(0, 16);
+    let mut push = |color: u32, primary_side: bool| {
+        if (color & 0xFF) >= 0xFF {
+            return;
+        }
+        out.push(GpuLayer::Effect(GpuEffectLayer {
+            x: x0,
+            y: y0,
+            w,
+            h,
+            stride: w as usize,
+            alpha: base_alpha.to_vec(),
+            cutout: None,
+            clip: clip_buf.clone(),
+            color,
+            kind: ImageKind::Character,
+            blur_be: be,
+            blur_sigma,
+            offset_x: 0,
+            offset_y: 0,
+            opacity,
+            sweep: Some(GpuSweep {
+                split_x,
+                rtl,
+                primary: primary_side,
+            }),
+        }));
+    };
+    push(secondary, false);
+    push(primary, true);
+}
+
+fn rasterize_line_boxes_gpu(
+    boxes: &[super::VisualLineBox],
+    ev: &PositionedEvent,
+    cfg: &RenderConfig,
+    out: &mut Vec<GpuLayer>,
+) {
+    for b in boxes {
+        let be = b.be.clamp(0, 16);
+        let sigma = b.blur_x_px.max(b.blur_y_px);
+        let bpad = (3.0 * sigma).ceil() as i32 + b.be.max(0) * 2;
+        let bx0 = (b.x - b.pad_x).floor() as i32;
+        let by0 = (b.y_top - b.pad_y).floor() as i32;
+        let bx1 = (b.x + b.width + b.pad_x).ceil() as i32;
+        let by1 = (b.y_top + b.height + b.pad_y).ceil() as i32;
+
+        let emit_box =
+            |offset_x: i32, offset_y: i32, color: u32, kind: ImageKind, out: &mut Vec<GpuLayer>| {
+                if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 {
+                    return;
+                }
+                let bpad64 = bpad as i64;
+                let ox64 = offset_x as i64;
+                let oy64 = offset_y as i64;
+                let x0 = (bx0 as i64)
+                    .min(bx0 as i64 + ox64)
+                    .saturating_sub(bpad64)
+                    .max(-bpad64 - ox64.abs()) as i32;
+                let y0 = (by0 as i64)
+                    .min(by0 as i64 + oy64)
+                    .saturating_sub(bpad64)
+                    .max(-bpad64 - oy64.abs()) as i32;
+                let x1 = (bx1 as i64)
+                    .max(bx1 as i64 + ox64)
+                    .saturating_add(bpad64)
+                    .min(cfg.frame_w as i64 + bpad64 + ox64.abs()) as i32;
+                let y1 = (by1 as i64)
+                    .max(by1 as i64 + oy64)
+                    .saturating_add(bpad64)
+                    .min(cfg.frame_h as i64 + bpad64 + oy64.abs()) as i32;
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                let w = (x1 - x0) as u32;
+                let h = (y1 - y0) as u32;
+                let Some(mut alpha) = alloc_zero_vec(w as usize * h as usize) else {
+                    return;
+                };
+                let fx0 = (bx0 as i64 - x0 as i64).max(0).min(w as i64) as usize;
+                let fx1 = (bx1 as i64 - x0 as i64).max(0).min(w as i64) as usize;
+                let fy0 = (by0 as i64 - y0 as i64).max(0).min(h as i64) as usize;
+                let fy1 = (by1 as i64 - y0 as i64).max(0).min(h as i64) as usize;
+                if fx1 <= fx0 || fy1 <= fy0 {
+                    return;
+                }
+                for row in fy0..fy1 {
+                    alpha[row * w as usize + fx0..row * w as usize + fx1].fill(255);
+                }
+                let clip_buf = ev.clip.as_ref().map(|clip| {
+                    let mut mask = vec![255u8; w as usize * h as usize];
+                    super::clip::apply_clip(clip, x0, y0, w, h, &mut mask);
+                    mask
+                });
+                out.push(GpuLayer::Effect(GpuEffectLayer {
+                    x: x0,
+                    y: y0,
+                    w,
+                    h,
+                    stride: w as usize,
+                    alpha,
+                    cutout: None,
+                    clip: clip_buf,
+                    color,
+                    kind,
+                    blur_be: be,
+                    blur_sigma: sigma,
+                    offset_x,
+                    offset_y,
+                    opacity: ev.opacity,
+                    sweep: None,
+                }));
+            };
+
+        if b.shad_x_px != 0.0 || b.shad_y_px != 0.0 {
+            let sx = b.shad_x_px.round() as i32;
+            let sy = b.shad_y_px.round() as i32;
+            emit_box(sx, sy, b.shadow_color, ImageKind::Shadow, out);
+        }
+        emit_box(0, 0, b.box_color, ImageKind::Outline, out);
     }
 }
 
@@ -263,9 +440,7 @@ pub fn rasterize_event_gpu(
     out: &mut Vec<GpuLayer>,
 ) {
     if !ev.line_boxes.is_empty() {
-        let mut box_images = Vec::new();
-        rasterize_line_boxes(&ev.line_boxes, ev, cfg, &mut box_images);
-        out.extend(box_images.into_iter().map(GpuLayer::Image));
+        rasterize_line_boxes_gpu(&ev.line_boxes, ev, cfg, out);
     }
     if ev.glyphs.is_empty() && ev.drawings.is_empty() {
         return;
@@ -369,6 +544,7 @@ pub fn rasterize_event_gpu(
             offset_x,
             offset_y,
             opacity: ev.opacity,
+            sweep: None,
         }));
     };
 
@@ -505,7 +681,8 @@ pub fn rasterize_event_gpu(
         }
     }
 
-    // 4. Partially swept karaoke (\kf/\K) stays on CPU because the split happens after blur.
+    // 4. Partially swept karaoke (\kf/\K): blur and split on the GPU in CPU order
+    // (unlit secondary first, then lit primary).
     for item in sweep_items {
         let Some(path) = kurbo_to_tiny_skia(&item.path) else {
             continue;
@@ -514,36 +691,23 @@ pub fn rasterize_event_gpu(
             continue;
         };
         m.fill_path(&path, FillRule::Winding, true, tx);
-        let mut base = m.take();
-        apply_blur_pair(
-            &mut base,
-            w as usize,
-            h as usize,
+        let base = m.take();
+        emit_sweep_pair_gpu(
+            out,
+            x0,
+            y0,
+            w,
+            h,
+            &base,
+            clip_buf.as_ref(),
+            item.secondary,
+            item.primary,
             item.be,
-            item.blur_q as f64 / 64.0,
+            (item.blur_q as f64 / 64.0) as f32,
+            item.split_x,
+            item.rtl,
+            ev.opacity,
         );
-        let Some(mut lit) = alloc_zero_vec(base.len()) else {
-            continue;
-        };
-        let Some(mut unlit) = alloc_zero_vec(base.len()) else {
-            continue;
-        };
-        for row in 0..h as usize {
-            for col in 0..w as usize {
-                let px = (x0 + col as i32) as f32;
-                let idx = row * w as usize + col;
-                let a = base[idx];
-                if a == 0 {
-                    continue;
-                }
-                let f = (item.split_x - px).clamp(0.0, 1.0);
-                let lit_frac = if item.rtl { 1.0 - f } else { f };
-                lit[idx] = (a as f32 * lit_frac).round() as u8;
-                unlit[idx] = a.saturating_sub(lit[idx]);
-            }
-        }
-        emit_cpu(out, unlit, item.secondary, ImageKind::Character);
-        emit_cpu(out, lit, item.primary, ImageKind::Character);
     }
 }
 

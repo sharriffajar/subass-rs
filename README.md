@@ -4,7 +4,7 @@ Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in 
 
 *   **Design Doc:** [docs/designs/ass_pure_rust_renderer.md](docs/designs/ass_pure_rust_renderer.md)
 *   **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md) — checklist selesai vs belum.
-*   **Status:** `v0.1.0` released (workspace version remains `0.1.0`) — Fase 0–3 plus post-release roadmap #4–#9: 100 fixtures / 139 parity rows, legacy `[V4 Styles]`, `\p2..\p4`, `\ko`/`\kt`, completed C ABI behaviors, explicit codepage decoding, font fallback/alias improvements, `fuzz_render`/`fuzz_capi` targets, profiling/benchmark verification, and optional `ass-gpu` wgpu compositing/texture export plus GPU `\be`/`\blur`/shadow effect pipeline. Visual parity verification requires dev-only `libass`.
+*   **Status:** `v0.1.0` released (workspace version remains `0.1.0`) — Fase 0–3 plus post-release roadmap #4–#9: 100 fixtures / 139 parity rows, legacy `[V4 Styles]`, `\p2..\p4`, `\ko`/`\kt`, completed C ABI behaviors, explicit codepage decoding, font fallback/alias improvements, `fuzz_render`/`fuzz_capi` targets, profiling/benchmark verification, and optional `ass-gpu` wgpu compositing/texture export plus GPU `\be`/`\blur`/shadow, `BorderStyle = 3` line-box, and karaoke sweep effect pipeline with pooled resources. Visual parity verification requires dev-only `libass`.
 *   **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 *   **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
@@ -12,7 +12,7 @@ Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in 
 
 Lihat [docs/ROADMAP.md](docs/ROADMAP.md) untuk checklist point-form status selesai vs belum.
 
-- **Selesai:** rilis `v0.1.0` (Fase 0–3), seluruh item pasca-rilis #4–#9, serta GPU compositing + ekspor `wgpu::Texture` dan pipeline efek GPU (`\be`/`\blur`/shadow/cutout/clip/opacity) di `ass-gpu`; verifikasi parity 139/139, tests/clippy, benchmark cached, fuzzing berbatas, pure-Rust link/symbol check, smoke test `mpv`/`ffmpeg`, serta parity/benchmark GPU di Vulkan Tesla T4 (Colab) dan GL llvmpipe.
+- **Selesai:** rilis `v0.1.0` (Fase 0–3), seluruh item pasca-rilis #4–#9, serta GPU compositing + ekspor `wgpu::Texture` dan pipeline efek GPU (`\be`/`\blur`/shadow/cutout/clip/opacity, line box `BorderStyle = 3`, karaoke sweep, resource pooling) di `ass-gpu`; verifikasi parity 139/139, tests/clippy, benchmark cached, fuzzing berbatas, pure-Rust link/symbol check, smoke test `mpv`/`ffmpeg`, serta parity/benchmark GPU di Vulkan Tesla T4 (Colab) dan GL llvmpipe.
 - **Belum / ditunda (v1.1+):** GPU vector rasterizer penuh/fill/stroke di GPU (`vello`/compute), custom scanline rasterizer, SIMD manual/`rayon`, composite-frame cache multi-frame, boolean-union stroker, konversi warna YCbCr, paritas piksel faux bold/italic, auto-deteksi encoding non-UTF-8, Graphite/WASM/font warna, Arabic fallback synthesis, validasi fisik macOS/Windows, publikasi crates.io, HTML heatmap, dan fuzzing jangka panjang.
 
 ## Workspace Crates
@@ -21,7 +21,7 @@ Lihat [docs/ROADMAP.md](docs/ROADMAP.md) untuk checklist point-form status seles
 | --- | --- |
 | `crates/ass-core` | Pure-Rust engine (`#![forbid(unsafe_code)]`): `parser`, `fonts`, `layout`, `raster`. |
 | `crates/ass-capi` | `cdylib` + `rlib` exporting the `libass.so.9` C ABI subset (`unsafe` isolated here). |
-| `crates/ass-gpu` | Optional `wgpu` compositor, texture-export, and deferred blur/shadow effect crate for native Rust players; not a dependency of `ass-capi`/`libass.so.9`. |
+| `crates/ass-gpu` | Optional `wgpu` compositor, texture-export, and deferred blur/shadow/line-box/karaoke effect crate for native Rust players; not a dependency of `ass-capi`/`libass.so.9`. |
 | `crates/ass-diff-test` | Dev-only CLI comparing `ass-core` output against system `libass` C (`SSIM_RGB`, `bbox_delta_px`, ABI layout checks, `dlopen` probe, benchmarks). |
 
 ## Quick Start

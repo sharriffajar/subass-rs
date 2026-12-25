@@ -522,18 +522,20 @@ impl GpuCompositor {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ass-gpu-composite-encoder"),
         });
-        let mut effect_outputs: Vec<effect::EffectOutput> = Vec::new();
+        let mut effect_slots: Vec<usize> = Vec::new();
         for item in &active {
             if let ActiveLayer::Effect { layer } = item {
-                let output = self.effects.process(
+                let slot_index = effect_slots.len();
+                self.effects.process(
                     device,
                     queue,
                     &mut encoder,
                     &self.bind_group_layout,
                     &self.sampler,
+                    slot_index,
                     layer,
                 );
-                effect_outputs.push(output);
+                effect_slots.push(slot_index);
             }
         }
 
@@ -687,9 +689,9 @@ impl GpuCompositor {
                 for batch in &batches {
                     let bind_group = match batch.source {
                         SourceKey::Page(page_index) => &self.pages[page_index].bind_group,
-                        SourceKey::Effect(effect_index) => {
-                            &effect_outputs[effect_index].composite_bind_group
-                        }
+                        SourceKey::Effect(effect_index) => self
+                            .effects
+                            .composite_bind_group(effect_slots[effect_index]),
                     };
                     render_pass.set_bind_group(0, bind_group, &[]);
                     let start = batch.start as u64 * instance_size;

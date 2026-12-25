@@ -1,6 +1,7 @@
 struct FinalizeParams {
-    shift_flags: vec4<i32>,    // x = offset_x, y = offset_y, z = flags (bit0 cutout, bit1 clip)
+    shift_flags: vec4<i32>,    // x = offset_x, y = offset_y, z = flags (bit0 cutout, bit1 clip, bit2 sweep, bit3 sweep rtl, bit4 sweep primary)
     opacity_scale: vec4<f32>,  // x = opacity, y = source scale (255 for u8 source)
+    sweep: vec4<f32>,          // x = split_x (frame space), y = layer origin x
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -39,6 +40,17 @@ fn fs_finalize(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let src_coord = out_coord - vec2<i32>(params.shift_flags.x, params.shift_flags.y);
     var a = clamp(floor(sample_blur(src_coord) + 0.5), 0.0, 255.0);
     let flags = params.shift_flags.z;
+    if ((flags & 4) != 0) {
+        let px = params.sweep.y + f32(out_coord.x);
+        let f = clamp(params.sweep.x - px, 0.0, 1.0);
+        let lit_frac = select(f, 1.0 - f, (flags & 8) != 0);
+        let lit = floor(a * lit_frac + 0.5);
+        if ((flags & 16) != 0) {
+            a = lit;
+        } else {
+            a = max(a - lit, 0.0);
+        }
+    }
     if ((flags & 1) != 0) {
         let cutout = floor(sample_aux(out_coord).r * 255.0 + 0.5);
         a = max(a - cutout, 0.0);

@@ -1,7 +1,7 @@
 # Pure-Rust ASS Subtitle Renderer (v1.0 Architecture & Roadmap)
 
 *   **Author:** Project Author
-*   **Status:** Finalized (Post-Goldfish Review v3); post-`v0.1.0` roadmap #4–#9 applied (100 fixture / 139 baris parity, fuzzing layout/raster/C ABI, profiling + optimasi blur) plus crate opsional `ass-gpu` untuk compositing/ekspor tekstur `wgpu` dan pipeline efek blur/shadow GPU; workspace version tetap `0.1.0`.
+*   **Status:** Finalized (Post-Goldfish Review v3); post-`v0.1.0` roadmap #4–#9 applied (100 fixture / 139 baris parity, fuzzing layout/raster/C ABI, profiling + optimasi blur) plus crate opsional `ass-gpu` untuk compositing/ekspor tekstur `wgpu` dan pipeline efek blur/shadow/line-box/karaoke GPU dengan resource pooling; workspace version tetap `0.1.0`.
 *   **Date:** 2026-12-24
 
 --------------------------------------------------------------------------------
@@ -10,7 +10,7 @@
 
 Dokumen ini menetapkan arsitektur, kontrak API, batas ruang lingkup (*scope*), dan rencana implementasi untuk membangun engine render subtitle ASS (*Advanced SubStation Alpha*) **pure Rust** sebagai target pengganti *drop-in* `libass.so.9` yang dimuat melalui `LD_PRELOAD` pada `mpv` dan FFmpeg. Dalam dokumen ini, *pure Rust* berarti artefak rilis tidak melakukan *link* (`DT_NEEDED` maupun statis) atau `dlopen` terhadap library teks/grafis C (`FreeType`, `HarfBuzz`, `FriBidi`, `Fontconfig`); hanya runtime OS standar (`libc`, `libm`, `libgcc_s`, `libpthread`, `libdl` bila diperlukan Rust `std`) dan `unsafe` terbatas di lapisan C ABI (`ass-capi`) yang diizinkan.
 
-Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini menggunakan **3 crate inti** (`ass-core`, `ass-capi`, `ass-diff-test`), ditambah crate opsional `ass-gpu` pasca-`v0.1.0` untuk compositing/ekspor tekstur dan efek blur/shadow GPU, urutan kerja *vertical slice* (satu dialog tampil end-to-end lebih dulu sebelum efek lanjut), crate ekosistem pure Rust yang sudah ada, dan pengukuran performa sebelum membangun cache kompleks (optimasi GPU `wgpu`/`vello`, custom scanline rasterizer, SIMD manual AVX2/NEON, dan *boolean path union* stroker ditunda ke v1.1+).
+Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini menggunakan **3 crate inti** (`ass-core`, `ass-capi`, `ass-diff-test`), ditambah crate opsional `ass-gpu` pasca-`v0.1.0` untuk compositing/ekspor tekstur dan efek blur/shadow/line-box/karaoke GPU, urutan kerja *vertical slice* (satu dialog tampil end-to-end lebih dulu sebelum efek lanjut), crate ekosistem pure Rust yang sudah ada, dan pengukuran performa sebelum membangun cache kompleks (optimasi GPU `wgpu`/`vello`, custom scanline rasterizer, SIMD manual AVX2/NEON, dan *boolean path union* stroker ditunda ke v1.1+).
 
 > **Post-`v0.1.0` (#4) update:** versi workspace tetap `0.1.0`. Legacy `[V4 Styles]`, drawing `\p2..\p4`, karaoke `\ko`/`\kt`, `Collisions: Reverse` (kompatibel dengan perilaku libass 0.17.x), pemetaan lengkap metadata `YCbCr Matrix`, validasi path font macOS/Windows + scanner case-insensitive, dan perluasan corpus menjadi **22 fixture / 25 baris parity** sudah diimplementasikan dan diverifikasi.
 
@@ -19,6 +19,8 @@ Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini mengguna
 > **Post-`v0.1.0` GPU update:** versi workspace tetap `0.1.0`. Crate opsional `crates/ass-gpu` (di luar dependency graph `ass-capi`/`libass.so.9`) mengimplementasikan compositing layer `RenderedImage` dengan `wgpu` 31 ke `wgpu::TextureView`/`wgpu::Texture` (`Rgba8Unorm`/`Bgra8Unorm`, premultiplied alpha) memakai atlas alpha `R8Unorm` multi-page. Rasterisasi vektor dan efek berat tetap di CPU. Terverifikasi di Vulkan Tesla T4 (Colab) dan GL llvmpipe lokal: parity max delta ≤ 2 byte terhadap referensi CPU; baseline T4 release (median composite + wait) dialogue 1080p `0.157 ms`, heavy 1080p `0.320 ms`, dialogue 4K `0.354 ms`, heavy 4K `0.860 ms`.
 
 > **Post-`v0.1.0` GPU milestone 2 update:** versi workspace tetap `0.1.0`. `ass-core` kini menerbitkan `GpuLayer::{Image,Effect}` dengan mask mentah CPU dan metadata `GpuEffectLayer` melalui `Renderer::render_gpu_frame`; `collect_event_geometry` dan jalur cached glyph dipakai bersama agar fill/stroke/anti-aliasing tetap setara CPU. `ass-gpu` memindahkan `\be`/`\blur` (Gaussian/box), shadow shift, cutout outline, clip, dan opacity ke render pass `blur.wgsl`/`finalize.wgsl` dengan intermediate `Rgba16Float` ping-pong, lalu mengomposit hasilnya secara premultiplied. Fill/stroke/geometri dan split karaoke tetap di CPU; line box (`BorderStyle = 3`) dan karaoke sweep sebagian dengan blur masih difinalisasi CPU. Terverifikasi di Vulkan Tesla T4 dan GL llvmpipe: 7 fixture efek max delta ≤ 2 byte (blur-only/shadow max 1), test sintetis blur/shadow/cutout/clip/opacity lulus. Benchmark `effect_bench` T4 release (uncached end-to-end, median total CPU vs GPU): blur 1080p `9.43 → 5.60 ms`, shadow 1080p `14.02 → 8.46 ms`, heavy 1080p `16.55 → 5.48 ms`, layered 1080p `26.30 → 11.42 ms`, heavy 4K `57.63 → 9.35 ms`.
+
+> **Post-`v0.1.0` GPU milestone 3 update:** versi workspace tetap `0.1.0`. `BorderStyle = 3` line box (box dan shadow) kini diterbitkan sebagai `GpuEffectLayer` mask persegi mentah dengan blur/shadow offset/clip/opacity dijalankan di GPU, dan split karaoke sebagian (`\kf`/`\K`) dipindah ke `finalize.wgsl` melalui metadata `GpuSweep` setelah blur (LTR/RTL, primary/secondary) baik di jalur cached maupun umum. `EffectEngine` memakai slot resource per efek yang dipakai ulang lintas frame dan ukuran: tekstur source/aux/ping-pong/final, uniform buffer, bind group blur/finalize/composite, dan scratch upload. Terverifikasi di Vulkan Tesla T4 dan GL llvmpipe: 6 unit + 14 integration test GPU + 1 doctest lulus dengan max delta ≤ 2 byte, termasuk fixture line box `03`/`59`/`98`, line box sintetis ber-blur/shadow offset/clip, 7 timestamp karaoke `16`/`100`/`14`/`55`/`79` cached+uncached, sweep sintetis, dan pooling lintas bentuk/ops/dua frame terantre. Benchmark `effect_bench` T4 release (uncached end-to-end, median total CPU vs GPU): blur 1080p `9.19 → 5.04 ms`, shadow 1080p `13.00 → 8.33 ms`, heavy 1080p `16.70 → 4.90 ms`, layered 1080p `24.71 → 10.71 ms`, heavy 4K `57.83 → 8.88 ms`; GPU total membaik dibanding milestone 2.
 
 ## The Problem
 
@@ -41,7 +43,7 @@ Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini mengguna
 
 Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 
-*   Backend GPU penuh (`vello`/`vello_cpu` atau rasterizer GPU) — pasca-`v0.1.0`, `crates/ass-gpu` sudah menyediakan compositing layer `RenderedImage`, ekspor `wgpu::Texture`, dan pipeline efek GPU untuk `\be`/`\blur`/shadow/cutout/clip/opacity; rasterisasi vektor/fill/stroke/geometri masih CPU dan tetap ditunda.
+*   Backend GPU penuh (`vello`/`vello_cpu` atau rasterizer GPU) — pasca-`v0.1.0`, `crates/ass-gpu` sudah menyediakan compositing layer `RenderedImage`, ekspor `wgpu::Texture`, dan pipeline efek GPU untuk `\be`/`\blur`/shadow/cutout/clip/opacity/line-box/karaoke sweep; rasterisasi vektor/fill/stroke/geometri dan mask mentah glyph/drawing masih CPU dan tetap ditunda.
 *   Custom CPU scanline rasterizer dan intrinsik SIMD manual (AVX2 / NEON).
 *   4-tier LRU cache dan *composite frame cache* multi-frame (hanya menyimpan hasil 1 frame sebelumnya untuk `detect_change == 0`).
 *   Transformasi warna berbasis `YCbCr Matrix` di dalam renderer — `libass` sendiri mengeluarkan `ASS_Image.color` RGB dan mengekspos matriks sebagai metadata; `subass-rs` memparse seluruh nilai `YCbCr Matrix` (Default/Unknown/None/TV-PC 601/709/240M/FCC) ke `ASS_Track.YCbCrMatrix` tanpa mengubah warna RGB.
@@ -249,7 +251,7 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
 
 *   Boolean-union stroker hanya bila perluasan corpus berikutnya menemukan deviasi bermakna di atas coverage-buffer compositing (Q2 saat ini tervalidasi baik).
 *   SIMD manual atau paralelisasi `rayon` opsional bila profiling 4K 60fps memerlukannya.
-*   Ekspor tekstur GPU `wgpu` + compositing layer + pipeline efek blur/shadow (`crates/ass-gpu`) sudah tersedia pasca-`v0.1.0`; rasterisasi vektor/fill/stroke GPU penuh (`vello`/compute) tetap opsional.
+*   Ekspor tekstur GPU `wgpu` + compositing layer + pipeline efek blur/shadow/line-box/karaoke dengan resource pooling (`crates/ass-gpu`) sudah tersedia pasca-`v0.1.0`; rasterisasi vektor/fill/stroke GPU penuh (`vello`/compute) tetap opsional.
 *   Perluasan corpus ke 100+ skrip typesetting anime sudah dilakukan pasca-`v0.1.0` (100 fixture / 139 baris parity, 139/139 lulus); fuzzing jangka panjang/berkelanjutan dan optimasi lanjutan (mis. SIMD manual atau paralelisasi) tetap opsional.
 *   Transformasi/ekspor warna `YCbCr Matrix` di sisi konsumen bila diperlukan (metadata ABI sudah lengkap, mengikuti model RGB `libass`).
 
