@@ -3,19 +3,17 @@
 Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in `libass.so.9` ABI compatibility for `mpv` and FFmpeg.
 
 *   **Design Doc:** [docs/designs/ass_pure_rust_renderer.md](docs/designs/ass_pure_rust_renderer.md)
+*   **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md) — checklist selesai vs belum.
 *   **Status:** `v0.1.0` released (workspace version remains `0.1.0`) — Fase 0–3 plus post-release roadmap #4–#9: 100 fixtures / 139 parity rows, legacy `[V4 Styles]`, `\p2..\p4`, `\ko`/`\kt`, completed C ABI behaviors, explicit codepage decoding, font fallback/alias improvements, `fuzz_render`/`fuzz_capi` targets, and profiling/benchmark verification. Visual parity verification requires dev-only `libass`.
 *   **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 *   **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
-## Post-`v0.1.0` Roadmap (#5–#9)
+## Roadmap
 
-| Item | Status |
-| --- | --- |
-| #5 C ABI completion | Style overrides + `ass_process_force_style`, selective style overrides (`ass_set_selective_style_override[_enabled]`), `ass_read_styles`, `ass_step_sub`, `ass_track_set_feature`, embedded font extraction, default font/family handling; 6 C ABI tests pass. |
-| #6 Encoding + fonts | `encoding_rs` codepage decoding (`parse_script_with_codepage` / `parse_styles_with_codepage`, fixtures 23–24) and expanded font fallback/alias resolution. |
-| #7 Corpus expansion | 100 fixtures / 139 parity rows generated deterministically via `scripts/gen_corpus.py`; 139/139 rows pass (dialogue min SSIM `0.9738`, bbox ≤ 1 px; typesetting min SSIM `0.9573`, bbox ≤ 2 px). |
-| #8 Fuzzing | `fuzz_render` (bounded layout/raster) and `fuzz_capi` (C ABI lifecycle/config/streaming/track mutation) added alongside `fuzz_parse`; bounded 180 s render/C ABI campaigns and a 60 s parser regression campaign completed with zero crashes/OOM. |
-| #9 Profiling/optimization | `perf` profiling identified raster blur and tiny-skia path fill/scan as dominant (layout < 2% cached); fused u8→f32 box-blur first pass is bit-identical. Cached benchmarks pass median + p95 targets at 1080p/4K; `--no-cache` BASE measured. |
+Lihat [docs/ROADMAP.md](docs/ROADMAP.md) untuk checklist point-form status selesai vs belum.
+
+- **Selesai:** rilis `v0.1.0` (Fase 0–3) dan seluruh item pasca-rilis #4–#9; verifikasi parity 139/139, tests/clippy, benchmark cached, fuzzing berbatas, pure-Rust link/symbol check, serta smoke test `mpv`/`ffmpeg`.
+- **Belum / ditunda (v1.1+):** backend GPU, custom scanline rasterizer, SIMD manual/`rayon`, composite-frame cache multi-frame, boolean-union stroker, konversi warna YCbCr, paritas piksel faux bold/italic, auto-deteksi encoding non-UTF-8, Graphite/WASM/font warna, Arabic fallback synthesis, validasi fisik macOS/Windows, publikasi crates.io, HTML heatmap, dan fuzzing jangka panjang.
 
 ## Workspace Crates
 
