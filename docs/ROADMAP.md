@@ -53,8 +53,8 @@ Legenda:
 ## Prioritas dekat (kandidat `v0.2.0`)
 
 - [ ] **Release gate & rilis `v0.2.0`** — jalankan ulang full gate (`abi_layout`, `dlopen_probe`, `cargo audit`/`deny`, smoke `mpv`/`ffmpeg`, cek `gpu_vector_fill` di Vulkan Tesla T4 pasca-scanline CPU), lalu bump versi & buat tag/release saat disetujui.
-- [ ] **Auto-deteksi encoding non-UTF-8** tanpa argumen `codepage` eksplisit (saat ini fallback lossy ke UTF-8/`U+FFFD`).
-- [ ] **HTML heatmap interaktif** untuk `ass-diff-test` (saat ini `report.json` + PNG `ref|rust|diff` untuk fixture gagal).
+- [x] **Auto-deteksi encoding non-UTF-8** tanpa argumen `codepage` eksplisit (`SHIFT_JIS`, `EUC_KR`, `GBK`, `BIG5`, `WINDOWS_1252` via `encoding_rs`, UTF-8/ASCII tetap zero-copy fast path; terverifikasi unit test `auto_detects_non_utf8_without_codepage`).
+- [x] **HTML heatmap interaktif** untuk `ass-diff-test` (`target/diff/report.html` self-contained dari `crates/ass-diff-test/src/html.rs`: KPI cards, filter kategori/status, pencarian, sorting, grid heatmap SSIM, dan preview modal diff PNG).
 
 ## Ditunda / opsional (`v1.1+`)
 

@@ -68,6 +68,18 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **Non-UTF-8 encoding auto-detection (`ass-core`):** `decode_script_text`
+  now strips UTF-8 BOM, keeps strict UTF-8 as a zero-copy `Cow::Borrowed` fast
+  path, and deterministically auto-detects BOM-less `SHIFT_JIS`, `EUC_KR`,
+  `GBK`, `BIG5`, and `WINDOWS_1252` via `encoding_rs` with script-aware scoring
+  (penalizing accidental halfwidth-katakana aliasing of GBK bytes). Tested via
+  `parser::tests::auto_detects_non_utf8_without_codepage` (`ass-core` 45/45,
+  `ass-capi` 6/6).
+- **Interactive HTML heatmap report (`ass-diff-test`):** adds
+  `crates/ass-diff-test/src/html.rs` emitting a self-contained
+  `target/diff/report.html` alongside `report.json` (KPI cards, category and
+  pass/fail filters, live fixture search, sortable columns, color-coded SSIM
+  heatmap grid, and modal preview for diff PNGs).
 - **4-tier LRU composite-frame cache (`CompositeCache`):** adds a bounded
   multi-frame composite cache (`glyph_limit / 8` = 4 MiB default, max 8
   entries) as Tier 4 of `RenderCaches` alongside `OutlineCache`,

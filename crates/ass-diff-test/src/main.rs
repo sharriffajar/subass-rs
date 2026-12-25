@@ -1,4 +1,5 @@
 mod bench;
+mod html;
 mod metrics;
 mod ref_libass;
 
@@ -242,6 +243,11 @@ fn main() -> ExitCode {
     if let Ok(json) = serde_json::to_string_pretty(&rows) {
         let _ = fs::write(&report_path, json);
         println!("wrote {}", report_path.display());
+    }
+    let html_path: PathBuf = out_dir.join("report.html");
+    let html = html::render_html_report(&rows, save_all);
+    if fs::write(&html_path, html).is_ok() {
+        println!("wrote {}", html_path.display());
     }
     if any_failed && !report_only {
         ExitCode::FAILURE

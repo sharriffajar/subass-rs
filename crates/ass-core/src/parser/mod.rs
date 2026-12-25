@@ -333,7 +333,97 @@ fn decode_script_text(input: &[u8]) -> std::borrow::Cow<'_, str> {
             .collect();
         return std::borrow::Cow::Owned(String::from_utf16_lossy(&units));
     }
-    String::from_utf8_lossy(input)
+    let body = input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input);
+    if let Ok(s) = std::str::from_utf8(body) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    if let Some(detected) = auto_detect_legacy_encoding(body) {
+        return std::borrow::Cow::Owned(detected);
+    }
+    String::from_utf8_lossy(body)
+}
+
+/// Score a decoded candidate string for legacy non-UTF-8 auto-detection.
+///
+/// Prefers clean decodes without replacement characters or unexpected C0 controls,
+/// and rewards script-specific characters (Kana, Hangul, CJK ideographs, Latin-1).
+fn score_decoded_candidate(enc: &'static encoding_rs::Encoding, text: &str) -> i64 {
+    let mut score = 0i64;
+    let mut has_non_ascii = false;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if cp < 0x20 && ch != '\t' && ch != '\n' && ch != '\r' {
+            return i64::MIN;
+        }
+        if ch == '\u{FFFD}' {
+            return i64::MIN;
+        }
+        if cp < 0x80 {
+            continue;
+        }
+        has_non_ascii = true;
+        if enc == encoding_rs::SHIFT_JIS {
+            if matches!(cp, 0x3040..=0x30FF) {
+                score += 6;
+            } else if matches!(cp, 0x4E00..=0x9FFF | 0x3000..=0x303F) {
+                score += 2;
+            } else if matches!(cp, 0xFF61..=0xFF9F) {
+                // Random GBK/Big5 lead/trail bytes frequently alias halfwidth katakana.
+                score -= 2;
+            } else {
+                score -= 1;
+            }
+        } else if enc == encoding_rs::EUC_KR {
+            if matches!(cp, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F) {
+                score += 6;
+            } else if matches!(cp, 0x4E00..=0x9FFF | 0x3000..=0x303F) {
+                score += 1;
+            } else {
+                score -= 1;
+            }
+        } else if enc == encoding_rs::GBK || enc == encoding_rs::BIG5 {
+            if matches!(cp, 0x4E00..=0x9FFF) {
+                score += if enc == encoding_rs::GBK { 3 } else { 2 };
+            } else if matches!(cp, 0x3000..=0x303F | 0xFF00..=0xFFEF) {
+                score += 2;
+            } else {
+                score -= 1;
+            }
+        } else if enc == encoding_rs::WINDOWS_1252 {
+            if matches!(cp, 0x00A0..=0x00FF | 0x2010..=0x2026 | 0x20AC) {
+                score += 1;
+            } else {
+                score -= 2;
+            }
+        }
+    }
+    if has_non_ascii { score } else { i64::MIN }
+}
+
+fn auto_detect_legacy_encoding(input: &[u8]) -> Option<String> {
+    const CANDIDATES: [&encoding_rs::Encoding; 5] = [
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::EUC_KR,
+        encoding_rs::GBK,
+        encoding_rs::BIG5,
+        encoding_rs::WINDOWS_1252,
+    ];
+    let mut best: Option<(i64, String)> = None;
+    for enc in CANDIDATES {
+        let (decoded, had_errors) = enc.decode_without_bom_handling(input);
+        if had_errors {
+            continue;
+        }
+        let s = decoded.as_ref();
+        let score = score_decoded_candidate(enc, s);
+        if score == i64::MIN {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, decoded.into_owned()));
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 fn legacy_encoding_for_label(label: &str) -> Option<&'static encoding_rs::Encoding> {
@@ -1067,6 +1157,31 @@ mod tests {
         assert!(parse_script_with_codepage(header.as_bytes(), Some("NO_SUCH_ENCODING")).is_none());
         // 0x81 is a Shift-JIS lead byte; 0x20 is not a valid trail byte.
         assert!(parse_script_with_codepage(&[0x81, 0x20], Some("SHIFT_JIS")).is_none());
+    }
+
+    #[test]
+    fn auto_detects_non_utf8_without_codepage() {
+        let header = "[Script Info]\r\nPlayResX: 1280\r\nPlayResY: 720\r\n[V4+ Styles]\r\nStyle: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,";
+        for (enc, text) in [
+            (encoding_rs::SHIFT_JIS, "日本語テスト"),
+            (encoding_rs::EUC_KR, "한국어 자막"),
+            (encoding_rs::GBK, "中文字幕测试"),
+            (encoding_rs::WINDOWS_1252, "café résumé"),
+        ] {
+            let (encoded, _, had_errors) = enc.encode(text);
+            assert!(!had_errors);
+            let mut bytes = header.as_bytes().to_vec();
+            bytes.extend_from_slice(&encoded);
+            bytes.extend_from_slice(b"\r\n");
+            let track = parse_script(&bytes);
+            assert_eq!(track.events.len(), 1, "{}", enc.name());
+            assert_eq!(track.events[0].text, text, "{}", enc.name());
+        }
+        // UTF-8 with BOM stays exact.
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(header.as_bytes());
+        utf8_bom.extend_from_slice("Halo 世界\r\n".as_bytes());
+        assert_eq!(parse_script(&utf8_bom).events[0].text, "Halo 世界");
     }
 
     #[test]
