@@ -20,20 +20,20 @@ Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in 
 
 ## Benchmarks
 
-### GPU `vector_bench` (Real Vulkan Tesla T4, driver `580.82.7.0`, median)
+### GPU `vector_bench` (Real Vulkan Tesla T4, driver `580.82.07`, `fcd571b`)
 
 | Mode & Case | CPU | GPU M4 (prep) | GPU `vec` (prep) | vs M4 | vs CPU |
 |---|---:|---:|---:|---:|---:|
-| Uncached `blur_1080p` | 9.11 ms | 5.10 (4.28) ms | **3.36 (1.46) ms** | **-34%** | **2.7×** |
-| Uncached `shadow_1080p` | 14.99 ms | 8.52 (7.89) ms | **6.56 (4.52) ms** | **-23%** | **2.3×** |
-| Uncached `heavy_1080p` | 17.77 ms | 5.33 (4.26) ms | **3.36 (1.20) ms** | **-37%** | **5.3×** |
-| Uncached `layered_1080p` | 26.17 ms | 10.75 (9.38) ms | **6.62 (2.22) ms** | **-38%** | **4.0×** |
-| Uncached `heavy_4k` | 59.23 ms | 8.62 (6.25) ms | **6.51 (1.63) ms** | **-24%** | **9.1×** |
-| Cached `blur_1080p` | 7.13 ms | 6.96 (5.95) ms | **3.79 (1.68) ms** | **-46%** | **1.9×** |
-| Cached `shadow_1080p` | 11.29 ms | 0.91 (0.27) ms | **0.89 (0.26) ms** | **-2%** | **12.7×** |
-| Cached `heavy_1080p` | 17.16 ms | 3.63 (2.56) ms | **2.07 (0.51) ms** | **-43%** | **8.3×** |
-| Cached `layered_1080p` | 22.07 ms | 11.58 (10.21) ms | **5.73 (2.34) ms** | **-51%** | **3.9×** |
-| Cached `heavy_4k` | 63.26 ms | 7.45 (4.61) ms | **5.84 (0.95) ms** | **-22%** | **10.8×** |
+| Uncached `blur_1080p` | 8.44 ms | 4.41 (3.53) ms | **3.30 (1.12) ms** | **-25%** | **2.6×** |
+| Uncached `shadow_1080p` | 19.01 ms | 9.04 (8.18) ms | **7.37 (4.37) ms** | **-18%** | **2.6×** |
+| Uncached `heavy_1080p` | 23.22 ms | 5.71 (4.30) ms | **4.00 (0.99) ms** | **-30%** | **5.8×** |
+| Uncached `layered_1080p` | 35.91 ms | 11.85 (9.96) ms | **8.72 (2.40) ms** | **-26%** | **4.1×** |
+| Uncached `heavy_4k` | 88.38 ms | 11.93 (9.27) ms | **6.95 (1.55) ms** | **-42%** | **12.7×** |
+| Cached `blur_1080p` | 4.84 ms | 3.71 (2.85) ms | **2.70 (0.80) ms** | **-27%** | **1.8×** |
+| Cached `shadow_1080p` | 6.81 ms | 0.81 (0.18) ms | **0.79 (0.17) ms** | **-2%** | **8.6×** |
+| Cached `heavy_1080p` | 10.29 ms | 2.67 (1.63) ms | **1.79 (0.29) ms** | **-33%** | **5.7×** |
+| Cached `layered_1080p` | 13.74 ms | 6.97 (5.44) ms | **4.58 (1.48) ms** | **-34%** | **3.0×** |
+| Cached `heavy_4k` | 41.09 ms | 6.35 (4.29) ms | **3.41 (0.61) ms** | **-46%** | **12.0×** |
 
 ### CPU `subrs-diff-test --bench` (single-thread release, cached)
 
