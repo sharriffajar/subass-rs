@@ -6,12 +6,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ass_core::{parser, Library, LibraryConfig, RenderConfig, Renderer};
+use ass_core::{Library, LibraryConfig, RenderConfig, Renderer, parser};
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{
-    alpha_bbox, bbox_delta_px, composite_layers, ssim_rgb_union_bbox, write_side_by_side_png,
-    RgbaLayer,
+    RgbaLayer, alpha_bbox, bbox_delta_px, composite_layers, ssim_rgb_union_bbox,
+    write_side_by_side_png,
 };
 
 #[derive(Debug, Deserialize)]
@@ -147,10 +147,7 @@ fn main() -> ExitCode {
             Some(cp) => match parser::parse_script_with_codepage(&bytes, Some(cp)) {
                 Some(t) => t,
                 None => {
-                    eprintln!(
-                        "failed to decode {} with codepage {}",
-                        fx.name, cp
-                    );
+                    eprintln!("failed to decode {} with codepage {}", fx.name, cp);
                     return ExitCode::FAILURE;
                 }
             },
@@ -189,7 +186,7 @@ fn main() -> ExitCode {
                     w: img.w,
                     h: img.h,
                     stride: img.stride,
-                    alpha: img.alpha.clone(),
+                    alpha: img.alpha.to_vec(),
                     color: img.color,
                 })
                 .collect();

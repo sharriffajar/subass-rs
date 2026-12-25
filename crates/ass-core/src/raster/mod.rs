@@ -168,7 +168,7 @@ fn finalize_and_emit(
             w: cw,
             h: ch,
             stride: cw as usize,
-            alpha: cropped,
+            alpha: std::sync::Arc::new(cropped),
             color,
             kind,
         });
@@ -471,7 +471,7 @@ fn glyph_mask(
         y: 0,
         w: 0,
         h: 0,
-        alpha: Vec::new(),
+        alpha: std::sync::Arc::from(Vec::new()),
     };
     let mut path = load_glyph_outline(lib, embedded, g, outline_cache.as_deref_mut())?;
     if path.elements().is_empty() {
@@ -530,7 +530,7 @@ fn glyph_mask(
         y: ly,
         w,
         h,
-        alpha: mask.take(),
+        alpha: std::sync::Arc::from(mask.take()),
     };
     let bytes = gm.alpha.len() + 32;
     glyph_cache.insert(key, gm.clone(), bytes);
@@ -574,9 +574,7 @@ fn composite_glyph_mask(
         let dstart = dyi * w + dst_x;
         let drow = &mut buf[dstart..dstart + len];
         for (d, &s) in drow.iter_mut().zip(srow) {
-            if s > *d {
-                *d = s;
-            }
+            *d = (*d).max(s);
         }
     }
 }
@@ -839,6 +837,73 @@ fn build_glyph_cache_layout(
     })
 }
 
+fn split_sweep_masks(
+    x0: i32,
+    w: u32,
+    h: u32,
+    base: &[u8],
+    split_x: f32,
+    rtl: bool,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut lit = alloc_zero_vec(wu.checked_mul(hu)?)?;
+    let mut unlit = alloc_zero_vec(wu.checked_mul(hu)?)?;
+    let wi = wu as i32;
+    let mut cut = ((split_x - x0 as f32 - 1.0).floor() as i32 + 1).clamp(0, wi) as usize;
+    let f_at = |col: usize| -> f32 {
+        let px = (x0 + col as i32) as f32;
+        (split_x - px).clamp(0.0, 1.0)
+    };
+    while cut < wu && f_at(cut) >= 1.0 {
+        cut += 1;
+    }
+    while cut > 0 && f_at(cut - 1) < 1.0 {
+        cut -= 1;
+    }
+    let boundary = if cut < wu {
+        let f = f_at(cut);
+        Some((cut, if rtl { 1.0 - f } else { f }))
+    } else {
+        None
+    };
+    for row in 0..hu {
+        let src = &base[row * wu..(row + 1) * wu];
+        let lrow = &mut lit[row * wu..(row + 1) * wu];
+        let urow = &mut unlit[row * wu..(row + 1) * wu];
+        if rtl {
+            urow[..cut].copy_from_slice(&src[..cut]);
+            if let Some((col, lit_frac)) = boundary {
+                let after = col + 1;
+                if after < wu {
+                    lrow[after..].copy_from_slice(&src[after..]);
+                }
+                let a = src[col];
+                if a != 0 {
+                    let lv = (a as f32 * lit_frac).round() as u8;
+                    lrow[col] = lv;
+                    urow[col] = a.saturating_sub(lv);
+                }
+            }
+        } else {
+            lrow[..cut].copy_from_slice(&src[..cut]);
+            if let Some((col, lit_frac)) = boundary {
+                let after = col + 1;
+                if after < wu {
+                    urow[after..].copy_from_slice(&src[after..]);
+                }
+                let a = src[col];
+                if a != 0 {
+                    let lv = (a as f32 * lit_frac).round() as u8;
+                    lrow[col] = lv;
+                    urow[col] = a.saturating_sub(lv);
+                }
+            }
+        }
+    }
+    Some((lit, unlit))
+}
+
 fn emit_cached_sweeps(
     layout: &GlyphCacheLayout,
     ev: &PositionedEvent,
@@ -887,26 +952,10 @@ fn emit_cached_sweeps(
             let d = &layout.cached[i];
             composite_glyph_mask(&mut base, swu, shu, sx0, sy0, &d.fill, d.ix, d.iy);
         }
-        let Some(mut lit) = alloc_zero_vec(base.len()) else {
+        let Some((lit, unlit)) = split_sweep_masks(sx0, sw, sh, &base, item.split_x, item.rtl)
+        else {
             return false;
         };
-        let Some(mut unlit) = alloc_zero_vec(base.len()) else {
-            return false;
-        };
-        for row in 0..shu {
-            for col in 0..swu {
-                let px = (sx0 + col as i32) as f32;
-                let idx = row * swu + col;
-                let a = base[idx];
-                if a == 0 {
-                    continue;
-                }
-                let f = (item.split_x - px).clamp(0.0, 1.0);
-                let lit_frac = if item.rtl { 1.0 - f } else { f };
-                lit[idx] = (a as f32 * lit_frac).round() as u8;
-                unlit[idx] = a.saturating_sub(lit[idx]);
-            }
-        }
         finalize_and_emit(
             out,
             sx0,
@@ -1573,26 +1622,9 @@ fn rasterize_event(
             item.be,
             item.blur_q as f64 / 64.0,
         );
-        let Some(mut lit) = alloc_zero_vec(base.len()) else {
+        let Some((lit, unlit)) = split_sweep_masks(x0, w, h, &base, item.split_x, item.rtl) else {
             continue;
         };
-        let Some(mut unlit) = alloc_zero_vec(base.len()) else {
-            continue;
-        };
-        for row in 0..h as usize {
-            for col in 0..w as usize {
-                let px = (x0 + col as i32) as f32;
-                let idx = row * w as usize + col;
-                let a = base[idx];
-                if a == 0 {
-                    continue;
-                }
-                let f = (item.split_x - px).clamp(0.0, 1.0);
-                let lit_frac = if item.rtl { 1.0 - f } else { f };
-                lit[idx] = (a as f32 * lit_frac).round() as u8;
-                unlit[idx] = a.saturating_sub(lit[idx]);
-            }
-        }
         finalize_and_emit(
             out,
             x0,

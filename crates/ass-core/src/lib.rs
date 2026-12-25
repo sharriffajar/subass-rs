@@ -13,6 +13,7 @@ pub mod raster;
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub use fonts::{FontId, Library};
 pub use parser::{EventData, ParsedTrack, ScriptInfo, StyleData, TrackPriv};
@@ -134,7 +135,8 @@ pub struct RenderedImage {
     pub w: u32,
     pub h: u32,
     pub stride: usize,
-    pub alpha: Vec<u8>,
+    /// Shared coverage buffer so cached layers can be cloned without copying pixels.
+    pub alpha: Arc<Vec<u8>>,
     pub color: u32,
     pub kind: ImageKind,
 }
@@ -218,6 +220,19 @@ impl Renderer {
                 if ev.opacity <= 0.0 {
                     continue;
                 }
+                if ev.time_varying {
+                    let caches = &mut self.caches;
+                    raster::rasterize_single_event(
+                        lib,
+                        ev,
+                        &track.fonts,
+                        &self.cfg,
+                        Some(&mut caches.outlines),
+                        Some(&mut caches.glyphs),
+                        &mut images,
+                    );
+                    continue;
+                }
                 let ev_key = hash_positioned_event(lib.font_generation, &self.cfg, ev);
                 if let Some(cached) = self.caches.bitmaps.get(&ev_key) {
                     images.extend(cached.iter().cloned());
@@ -291,7 +306,7 @@ impl Renderer {
                     },
                     &mut layers,
                 );
-            } else if self.cfg.cache_enabled {
+            } else if self.cfg.cache_enabled && !ev.time_varying {
                 let ev_key = hash_positioned_event(lib.font_generation, &self.cfg, ev);
                 if let Some(cached) = self.caches.bitmaps.get(&ev_key) {
                     layers.extend(cached.iter().cloned().map(GpuLayer::Image));
@@ -313,13 +328,23 @@ impl Renderer {
                 }
             } else {
                 let mut single = Vec::new();
+                let cache_enabled = self.cfg.cache_enabled;
+                let caches = &mut self.caches;
                 raster::rasterize_single_event(
                     lib,
                     ev,
                     &track.fonts,
                     &self.cfg,
-                    None,
-                    None,
+                    if cache_enabled {
+                        Some(&mut caches.outlines)
+                    } else {
+                        None
+                    },
+                    if cache_enabled {
+                        Some(&mut caches.glyphs)
+                    } else {
+                        None
+                    },
                     &mut single,
                 );
                 layers.extend(single.into_iter().map(GpuLayer::Image));
@@ -484,7 +509,7 @@ mod tests {
                     i.stride,
                     i.color,
                     i.kind as i32,
-                    i.alpha.clone(),
+                    i.alpha.to_vec(),
                 )
             })
             .collect()

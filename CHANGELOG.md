@@ -65,6 +65,18 @@ change set.
   layout <2%). The box-blur first horizontal pass now fuses u8→f32 conversion
   with matching output; `--bench` and `--bench --no-cache` baselines are
   recorded below.
+- **CPU fast-path & blur/cache optimization pass:** replaced FNV-1a with a
+  word-at-a-time `FxHasher64` and O(1) amortized LRU compaction (`order` with
+  monotonic ticks) in `ByteLruCache`; shared `RenderedImage::alpha` (`Arc<Vec<u8>>`)
+  and `GlyphMask::alpha` (`Arc<[u8]>`) to avoid pixel copies; routed
+  `time_varying` events around the whole-event bitmap cache so they reuse
+  outline/glyph caches; added `split_sweep_masks` fast slicing; upgraded
+  `raster::blur` with thread-local `BlurScratch`, non-zeroing `ensure_len`
+  growth, const-radius symmetric Gaussian horizontal passes, and Q8 integer
+  prefix-sum 3-pass box blur (with f32 fallback for very wide masks). Cached
+  medians improved to `0.206 ms` (`dialogue_dynamic` 1080p), `0.568 ms`
+  (`dialogue_dynamic_4k`), `2.728 ms` (`typesetting` 1080p), and `6.535 ms`
+  (`typeset_4k`).
 - Complete `YCbCr Matrix` metadata parsing and `ASS_Track.YCbCrMatrix` ABI
   mapping (`Default`, `Unknown`, `None`, TV/PC 601/709, SMPTE 240M, FCC), with
   parser and C API round-trip tests.

@@ -3,7 +3,7 @@
 //! shaped visual-line `LayoutCache`, and whole-event `BitmapCache` within the 32 MiB glyph budget.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
 use kurbo::BezPath;
@@ -13,13 +13,16 @@ use crate::layout::bidi_wrap::LogicalGlyph;
 use crate::parser::{EventData, ParsedTrack};
 use crate::{RenderConfig, RenderedImage};
 
-/// Fast non-cryptographic FNV-1a 64-bit hasher for deterministic structural digests.
-#[derive(Clone, Copy)]
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+/// Fast non-cryptographic 64-bit Fx-style hasher for structural digests and cache maps.
+#[derive(Clone, Copy, Default)]
 pub struct FxHasher64(u64);
 
-impl Default for FxHasher64 {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+impl FxHasher64 {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
     }
 }
 
@@ -31,10 +34,63 @@ impl Hasher for FxHasher64 {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= b as u64;
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_ne_bytes(*chunk));
         }
+        for &b in remainder {
+            self.add(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_i8(&mut self, i: i8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_i16(&mut self, i: i16) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.add(i as u64);
     }
 }
 
@@ -161,10 +217,17 @@ fn hash_style(h: &mut FxHasher64, st: &crate::parser::StyleData) {
     st.treat_fontname_as_pattern.hash(h);
 }
 
-/// Generic byte-accounted FIFO/LRU cache with explicit maximum byte budget.
+struct CacheEntry<V> {
+    value: V,
+    bytes: usize,
+    tick: u64,
+}
+
+/// Generic byte-accounted LRU cache with explicit maximum byte and entry budgets.
 pub struct ByteLruCache<K, V> {
-    map: HashMap<K, (V, usize)>,
-    order: VecDeque<K>,
+    map: HashMap<K, CacheEntry<V>, BuildHasherDefault<FxHasher64>>,
+    order: VecDeque<(u64, K)>,
+    clock: u64,
     used_bytes: usize,
     max_bytes: usize,
     max_entries: usize, // 0 = unlimited
@@ -173,8 +236,9 @@ pub struct ByteLruCache<K, V> {
 impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::with_hasher(BuildHasherDefault::<FxHasher64>::default()),
             order: VecDeque::new(),
+            clock: 0,
             used_bytes: 0,
             max_bytes,
             max_entries: 0,
@@ -195,14 +259,35 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.clock = 0;
         self.used_bytes = 0;
     }
 
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    #[inline]
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > self.map.len().saturating_mul(2) + 64 {
+            self.compact_order();
+        }
+    }
+
+    fn compact_order(&mut self) {
+        let Self { map, order, .. } = self;
+        order.retain(|(tick, key)| map.get(key).is_some_and(|entry| entry.tick == *tick));
+    }
+
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        if self.map.contains_key(key) {
-            self.order.retain(|k| k != key);
-            self.order.push_back(key.clone());
-            self.map.get(key).map(|(v, _)| v)
+        let tick = self.next_tick();
+        if let Some(entry) = self.map.get_mut(key) {
+            entry.tick = tick;
+            self.order.push_back((tick, key.clone()));
+            self.compact_if_needed();
+            self.map.get(key).map(|entry| &entry.value)
         } else {
             None
         }
@@ -212,14 +297,22 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
         if self.max_bytes == 0 || bytes > self.max_bytes {
             return;
         }
-        if let Some((_, old_b)) = self.map.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old_b);
-            self.order.retain(|k| k != &key);
+        let tick = self.next_tick();
+        if let Some(old) = self.map.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
         self.used_bytes = self.used_bytes.saturating_add(bytes);
-        self.order.push_back(key.clone());
-        self.map.insert(key, (val, bytes));
+        self.order.push_back((tick, key.clone()));
+        self.map.insert(
+            key,
+            CacheEntry {
+                value: val,
+                bytes,
+                tick,
+            },
+        );
         self.evict();
+        self.compact_if_needed();
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -237,10 +330,15 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
     fn evict(&mut self) {
         while (self.used_bytes > self.max_bytes
             || (self.max_entries > 0 && self.map.len() > self.max_entries))
-            && let Some(oldest) = self.order.pop_front()
+            && let Some((tick, oldest)) = self.order.pop_front()
         {
-            if let Some((_, b)) = self.map.remove(&oldest) {
-                self.used_bytes = self.used_bytes.saturating_sub(b);
+            if self
+                .map
+                .get(&oldest)
+                .is_some_and(|entry| entry.tick == tick)
+                && let Some(removed) = self.map.remove(&oldest)
+            {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
             }
         }
     }
@@ -286,7 +384,7 @@ pub struct GlyphMask {
     pub y: i32,
     pub w: u32,
     pub h: u32,
-    pub alpha: Vec<u8>,
+    pub alpha: Arc<[u8]>,
 }
 
 /// Key for 2D rasterized glyph masks (`\be`/`\blur` and 3D transforms bypass the cache).

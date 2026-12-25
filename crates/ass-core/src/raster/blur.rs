@@ -1,31 +1,89 @@
 //! `\be` separable 3x3 binomial blur and `\blur` dynamic Gaussian / 3-pass sliding-window box blur.
 
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct BlurScratch {
+    f32_a: Vec<f32>,
+    f32_b: Vec<f32>,
+    padded: Vec<f32>,
+    acc: Vec<f32>,
+    pad_f32: Vec<f32>,
+    u8_tmp: Vec<u8>,
+    u16_a: Vec<u16>,
+    u16_b: Vec<u16>,
+    prefix_u32: Vec<u32>,
+    sum_u32: Vec<u32>,
+}
+
+thread_local! {
+    static BLUR_SCRATCH: RefCell<BlurScratch> = RefCell::new(BlurScratch::default());
+}
+
+fn ensure_len<T: Clone>(v: &mut Vec<T>, len: usize, fill: T) {
+    if v.len() < len {
+        v.resize(len, fill);
+    }
+}
+
 /// Apply `\be` separable `[1, 2, 1] / 4` binomial filter `passes` times (clamped `0..=16`).
 pub fn apply_be(buf: &mut [u8], w: usize, h: usize, passes: i32) {
     let n = passes.clamp(0, 16);
     if n == 0 || w == 0 || h == 0 || buf.len() != w * h {
         return;
     }
-    let mut tmp = vec![0u8; w * h];
+    BLUR_SCRATCH.with_borrow_mut(|ws| {
+        ensure_len(&mut ws.u8_tmp, w * h, 0);
+        apply_be_with_scratch(buf, w, h, n, &mut ws.u8_tmp);
+    });
+}
+
+fn apply_be_with_scratch(buf: &mut [u8], w: usize, h: usize, n: i32, tmp: &mut [u8]) {
     for _ in 0..n {
         // Horizontal pass [1, 2, 1] / 4 (zero-padded).
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let l = if x > 0 { buf[row + x - 1] as u16 } else { 0 };
-                let c = buf[row + x] as u16;
-                let r = if x + 1 < w { buf[row + x + 1] as u16 } else { 0 };
-                tmp[row + x] = ((l + c * 2 + r + 2) >> 2) as u8;
+        if w == 1 {
+            for y in 0..h {
+                let c = buf[y] as u16;
+                tmp[y] = ((c * 2 + 2) >> 2) as u8;
+            }
+        } else {
+            for y in 0..h {
+                let row = y * w;
+                let src = &buf[row..row + w];
+                let dst = &mut tmp[row..row + w];
+                dst[0] = ((src[0] as u16 * 2 + src[1] as u16 + 2) >> 2) as u8;
+                for x in 1..w - 1 {
+                    dst[x] = ((src[x - 1] as u16 + src[x] as u16 * 2 + src[x + 1] as u16 + 2) >> 2)
+                        as u8;
+                }
+                dst[w - 1] = ((src[w - 2] as u16 + src[w - 1] as u16 * 2 + 2) >> 2) as u8;
             }
         }
         // Vertical pass [1, 2, 1] / 4 (zero-padded).
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let u = if y > 0 { tmp[row - w + x] as u16 } else { 0 };
-                let c = tmp[row + x] as u16;
-                let d = if y + 1 < h { tmp[row + w + x] as u16 } else { 0 };
-                buf[row + x] = ((u + c * 2 + d + 2) >> 2) as u8;
+        if h == 1 {
+            for (dst, &c) in buf.iter_mut().zip(&tmp[..w]) {
+                *dst = (((c as u16) * 2 + 2) >> 2) as u8;
+            }
+        } else {
+            let (first, rest) = tmp.split_at(w);
+            let dst = &mut buf[..w];
+            for i in 0..w {
+                dst[i] = ((first[i] as u16 * 2 + rest[i] as u16 + 2) >> 2) as u8;
+            }
+            for y in 1..h - 1 {
+                let prev = &tmp[(y - 1) * w..y * w];
+                let cur = &tmp[y * w..(y + 1) * w];
+                let next = &tmp[(y + 1) * w..(y + 2) * w];
+                let dst = &mut buf[y * w..(y + 1) * w];
+                for i in 0..w {
+                    dst[i] = ((prev[i] as u16 + cur[i] as u16 * 2 + next[i] as u16 + 2) >> 2) as u8;
+                }
+            }
+            let prev = &tmp[(h - 2) * w..(h - 1) * w];
+            let last = &tmp[(h - 1) * w..h * w];
+            let dst = &mut buf[(h - 1) * w..h * w];
+            for i in 0..w {
+                dst[i] = ((prev[i] as u16 + last[i] as u16 * 2 + 2) >> 2) as u8;
             }
         }
     }
@@ -41,93 +99,128 @@ pub fn apply_blur(buf: &mut [u8], w: usize, h: usize, sigma: f64) {
     }
     let s = sigma.min(32.0);
     if s <= 2.0 {
-        apply_gaussian_1d(buf, w, h, s);
+        BLUR_SCRATCH.with_borrow_mut(|ws| {
+            let radius = (3.0 * s).ceil() as usize;
+            if radius == 0 {
+                return;
+            }
+            ensure_len(&mut ws.f32_a, w * h, 0.0);
+            ensure_len(&mut ws.acc, w, 0.0);
+            ensure_len(&mut ws.pad_f32, w + 2 * radius, 0.0);
+            apply_gaussian_1d(buf, w, h, s, radius, ws);
+        });
     } else {
         let boxes = boxes_for_gauss(s);
-        let mut tmp = vec![0f32; w * h];
-        let mut cur = vec![0f32; w * h];
-        let mut first_pass = true;
-        for bw in boxes {
-            let r = (bw - 1) / 2;
-            if r == 0 {
-                continue;
-            }
-            if first_pass {
-                box_blur_h_from_u8(buf, &mut tmp, w, h, r);
-                first_pass = false;
+        BLUR_SCRATCH.with_borrow_mut(|ws| {
+            if w.saturating_add(64) <= 65500 {
+                apply_box_int(buf, w, h, boxes, ws);
             } else {
-                box_blur_h(&cur, &mut tmp, w, h, r);
+                apply_box_f32(buf, w, h, boxes, ws);
             }
-            box_blur_v(&tmp, &mut cur, w, h, r);
-        }
-        if first_pass {
-            return;
-        }
-        for (dst, &src) in buf.iter_mut().zip(cur.iter()) {
-            *dst = if src >= 254.5 {
-                255
-            } else if src <= 0.0 {
-                0
-            } else {
-                (src + 0.5) as u8
-            };
-        }
+        });
     }
 }
 
-fn apply_gaussian_1d(buf: &mut [u8], w: usize, h: usize, sigma: f64) {
-    let radius = (3.0 * sigma).ceil() as usize;
-    if radius == 0 || w == 0 || h == 0 {
-        return;
-    }
-    let mut kernel = Vec::with_capacity(radius * 2 + 1);
+fn build_gaussian_kernel(sigma: f64, radius: usize) -> [f32; 13] {
+    let mut kernel = [0.0f32; 13];
     let mut sum = 0.0f64;
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     for i in -(radius as isize)..=(radius as isize) {
         let x = i as f64;
         let v = (-x * x * inv_2s2).exp();
-        kernel.push(v as f32);
+        kernel[(i + radius as isize) as usize] = v as f32;
         sum += v;
     }
     let inv = (1.0 / sum) as f32;
-    for k in &mut kernel {
+    for k in kernel.iter_mut().take(radius * 2 + 1) {
         *k *= inv;
     }
+    kernel
+}
 
-    let mut tmp = vec![0f32; w * h];
-    // Horizontal pass: accumulate each kernel tap over contiguous rows (auto-vectorizable).
-    for y in 0..h {
-        let row = &buf[y * w..(y + 1) * w];
-        let out = &mut tmp[y * w..(y + 1) * w];
-        for (ki, &kv) in kernel.iter().enumerate() {
-            let off = ki as isize - radius as isize;
-            let start = (-off).max(0) as usize;
-            let end = (w as isize - off).min(w as isize) as usize;
-            if start < end {
-                let src = &row[(start as isize + off) as usize..(end as isize + off) as usize];
-                let dst = &mut out[start..end];
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d += s as f32 * kv;
+fn horiz_const<const R: usize>(row: &[u8], out: &mut [f32], pad: &mut [f32], kernel: &[f32; 13]) {
+    let w = row.len();
+    for (p, &s) in pad[R..R + w].iter_mut().zip(row) {
+        *p = s as f32;
+    }
+    for (x, ox) in out.iter_mut().enumerate() {
+        let base = x + R;
+        let mut sum = kernel[R] * pad[base];
+        for k in 1..=R {
+            let wt = kernel[R + k];
+            sum += wt * (pad[base - k] + pad[base + k]);
+        }
+        *ox = sum;
+    }
+}
+
+fn horiz_dispatch(row: &[u8], out: &mut [f32], pad: &mut [f32], kernel: &[f32; 13], r: usize) {
+    match r {
+        1 => horiz_const::<1>(row, out, pad, kernel),
+        2 => horiz_const::<2>(row, out, pad, kernel),
+        3 => horiz_const::<3>(row, out, pad, kernel),
+        4 => horiz_const::<4>(row, out, pad, kernel),
+        5 => horiz_const::<5>(row, out, pad, kernel),
+        6 => horiz_const::<6>(row, out, pad, kernel),
+        _ => {
+            let w = row.len();
+            for (p, &s) in pad[r..r + w].iter_mut().zip(row) {
+                *p = s as f32;
+            }
+            for (x, ox) in out.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                for (k, &kv) in kernel[..=2 * r].iter().enumerate() {
+                    sum += kv * pad[x + k];
                 }
+                *ox = sum;
             }
         }
     }
+}
 
-    // Vertical pass: accumulate each kernel tap over a contiguous output row.
-    let mut acc = vec![0f32; w];
+fn apply_gaussian_1d(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    sigma: f64,
+    radius: usize,
+    ws: &mut BlurScratch,
+) {
+    let kernel = build_gaussian_kernel(sigma, radius);
+    let tmp = &mut ws.f32_a[..w * h];
+    let acc = &mut ws.acc[..w];
+    let pad = &mut ws.pad_f32[..w + 2 * radius];
+    pad.fill(0.0);
     for y in 0..h {
-        acc.fill(0.0);
-        for (ki, &kv) in kernel.iter().enumerate() {
-            let sy = y as isize + ki as isize - radius as isize;
-            if sy >= 0 && (sy as usize) < h {
-                let src = &tmp[sy as usize * w..(sy as usize + 1) * w];
+        let row = &buf[y * w..(y + 1) * w];
+        let out = &mut tmp[y * w..(y + 1) * w];
+        horiz_dispatch(row, out, pad, &kernel, radius);
+    }
+
+    // Vertical pass with symmetric kernel taps over whole rows (auto-vectorizable).
+    let center = kernel[radius];
+    for y in 0..h {
+        let center_row = &tmp[y * w..(y + 1) * w];
+        for (a, &s) in acc.iter_mut().zip(center_row) {
+            *a = s * center;
+        }
+        for k in 1..=radius {
+            let wt = kernel[radius + k];
+            if y >= k {
+                let src = &tmp[(y - k) * w..(y - k + 1) * w];
                 for (a, &s) in acc.iter_mut().zip(src) {
-                    *a += s * kv;
+                    *a += s * wt;
+                }
+            }
+            if y + k < h {
+                let src = &tmp[(y + k) * w..(y + k + 1) * w];
+                for (a, &s) in acc.iter_mut().zip(src) {
+                    *a += s * wt;
                 }
             }
         }
         let out = &mut buf[y * w..(y + 1) * w];
-        for (o, &a) in out.iter_mut().zip(&acc) {
+        for (o, &a) in out.iter_mut().zip(acc.iter()) {
             *o = if a >= 254.5 { 255 } else { (a + 0.5) as u8 };
         }
     }
@@ -141,9 +234,8 @@ fn boxes_for_gauss(sigma: f64) -> [usize; 3] {
     }
     wl = wl.max(1);
     let wu = wl + 2;
-    let m_ideal =
-        (12.0 * sigma * sigma - 3.0 * (wl * wl) as f64 - 12.0 * wl as f64 - 9.0)
-            / (-4.0 * wl as f64 - 4.0);
+    let m_ideal = (12.0 * sigma * sigma - 3.0 * (wl * wl) as f64 - 12.0 * wl as f64 - 9.0)
+        / (-4.0 * wl as f64 - 4.0);
     let m = m_ideal.round().clamp(0.0, 3.0) as usize;
     [
         if 0 < m { wl } else { wu },
@@ -152,7 +244,222 @@ fn boxes_for_gauss(sigma: f64) -> [usize; 3] {
     ]
 }
 
-fn box_blur_h_from_u8(src: &[u8], dst: &mut [f32], w: usize, h: usize, r: usize) {
+/// Integer fixed-point (Q8) 3-pass box blur. Prefix sums make each horizontal window O(1)
+/// and avoid per-pixel float division; the vertical pass is vectorizable across columns.
+fn apply_box_int(buf: &mut [u8], w: usize, h: usize, boxes: [usize; 3], ws: &mut BlurScratch) {
+    let len = w * h;
+    ensure_len(&mut ws.u16_a, len, 0);
+    ensure_len(&mut ws.u16_b, len, 0);
+    ensure_len(&mut ws.prefix_u32, w + 65, 0);
+    ensure_len(&mut ws.sum_u32, w, 0);
+    let mut first_pass = true;
+    for bw in boxes {
+        let r = (bw - 1) / 2;
+        if r == 0 {
+            continue;
+        }
+        let n = (2 * r + 1) as u32;
+        let recip = (65536 + n / 2) / n;
+        let prefix = &mut ws.prefix_u32[..w + 2 * r + 1];
+        if first_pass {
+            box_h_u8(buf, &mut ws.u16_a, w, h, r, n, recip, prefix);
+            box_v_u16(
+                &ws.u16_a[..len],
+                &mut ws.u16_b[..len],
+                w,
+                h,
+                r,
+                recip,
+                &mut ws.sum_u32[..w],
+            );
+            first_pass = false;
+        } else {
+            box_h_u16(
+                &ws.u16_b[..len],
+                &mut ws.u16_a[..len],
+                w,
+                h,
+                r,
+                n,
+                recip,
+                prefix,
+            );
+            box_v_u16(
+                &ws.u16_a[..len],
+                &mut ws.u16_b[..len],
+                w,
+                h,
+                r,
+                recip,
+                &mut ws.sum_u32[..w],
+            );
+        }
+    }
+    if !first_pass {
+        for (dst, &src) in buf.iter_mut().zip(&ws.u16_b[..len]) {
+            *dst = ((src as u32 + 128) >> 8).min(255) as u8;
+        }
+    }
+}
+
+fn prefix_row_u8(row: &[u8], w: usize, r: usize, prefix: &mut [u32]) {
+    prefix[..=r].fill(0);
+    let mut s = 0u32;
+    for (x, &v) in row.iter().enumerate() {
+        s += v as u32;
+        prefix[r + 1 + x] = s;
+    }
+    prefix[r + w + 1..w + 2 * r + 1].fill(s);
+}
+
+fn prefix_row_u16(row: &[u16], w: usize, r: usize, prefix: &mut [u32]) {
+    prefix[..=r].fill(0);
+    let mut s = 0u32;
+    for (x, &v) in row.iter().enumerate() {
+        s += v as u32;
+        prefix[r + 1 + x] = s;
+    }
+    prefix[r + w + 1..w + 2 * r + 1].fill(s);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_h_u8(
+    src: &[u8],
+    dst: &mut [u16],
+    w: usize,
+    h: usize,
+    r: usize,
+    n: u32,
+    recip: u32,
+    prefix: &mut [u32],
+) {
+    let n = n as usize;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        prefix_row_u8(row, w, r, prefix);
+        let out = &mut dst[y * w..(y + 1) * w];
+        for x in 0..w {
+            let diff = prefix[x + n] - prefix[x];
+            out[x] = ((diff * recip + 128) >> 8) as u16;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_h_u16(
+    src: &[u16],
+    dst: &mut [u16],
+    w: usize,
+    h: usize,
+    r: usize,
+    n: u32,
+    recip: u32,
+    prefix: &mut [u32],
+) {
+    let n = n as usize;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        prefix_row_u16(row, w, r, prefix);
+        let out = &mut dst[y * w..(y + 1) * w];
+        for x in 0..w {
+            let diff = prefix[x + n] - prefix[x];
+            out[x] = ((diff * recip + 32768) >> 16) as u16;
+        }
+    }
+}
+
+fn box_v_u16(
+    src: &[u16],
+    dst: &mut [u16],
+    w: usize,
+    h: usize,
+    r: usize,
+    recip: u32,
+    sum: &mut [u32],
+) {
+    sum.fill(0);
+    for yy in 0..=r.min(h - 1) {
+        let row = &src[yy * w..(yy + 1) * w];
+        for (s, &v) in sum.iter_mut().zip(row) {
+            *s += v as u32;
+        }
+    }
+    for y in 0..h {
+        let out = &mut dst[y * w..(y + 1) * w];
+        for (d, &s) in out.iter_mut().zip(sum.iter()) {
+            *d = ((s * recip + 32768) >> 16) as u16;
+        }
+        if y >= r {
+            let row = &src[(y - r) * w..(y - r + 1) * w];
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s -= v as u32;
+            }
+        }
+        let add = y + r + 1;
+        if add < h {
+            let row = &src[add * w..(add + 1) * w];
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s += v as u32;
+            }
+        }
+    }
+}
+
+/// Float fallback for very wide masks where a Q8 horizontal prefix sum could overflow `u32`.
+fn apply_box_f32(buf: &mut [u8], w: usize, h: usize, boxes: [usize; 3], ws: &mut BlurScratch) {
+    let len = w * h;
+    ensure_len(&mut ws.f32_a, len, 0.0);
+    ensure_len(&mut ws.f32_b, len, 0.0);
+    let mut first_pass = true;
+    for bw in boxes {
+        let r = (bw - 1) / 2;
+        if r == 0 {
+            continue;
+        }
+        ensure_len(&mut ws.padded, w + 2 * r, 0.0);
+        if first_pass {
+            box_blur_h_from_u8(
+                buf,
+                &mut ws.f32_a[..len],
+                w,
+                h,
+                r,
+                &mut ws.padded[..w + 2 * r],
+            );
+            first_pass = false;
+        } else {
+            box_blur_h(
+                &ws.f32_b[..len],
+                &mut ws.f32_a[..len],
+                w,
+                h,
+                r,
+                &mut ws.padded[..w + 2 * r],
+            );
+        }
+        box_blur_v(&ws.f32_a[..len], &mut ws.f32_b[..len], w, h, r);
+    }
+    if !first_pass {
+        for (dst, &src) in buf.iter_mut().zip(&ws.f32_b[..len]) {
+            *dst = if src >= 254.5 {
+                255
+            } else if src <= 0.0 {
+                0
+            } else {
+                (src + 0.5) as u8
+            };
+        }
+    }
+}
+
+fn box_blur_h_from_u8(
+    src: &[u8],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    r: usize,
+    padded: &mut [f32],
+) {
     if w == 0 || h == 0 || r == 0 {
         for (d, &s) in dst.iter_mut().zip(src) {
             *d = s as f32;
@@ -160,7 +467,7 @@ fn box_blur_h_from_u8(src: &[u8], dst: &mut [f32], w: usize, h: usize, r: usize)
         return;
     }
     let inv = 1.0 / (2 * r + 1) as f32;
-    let mut padded = vec![0.0f32; w + 2 * r];
+    padded.fill(0.0);
     for y in 0..h {
         let row = y * w;
         let srow = &src[row..row + w];
@@ -178,14 +485,14 @@ fn box_blur_h_from_u8(src: &[u8], dst: &mut [f32], w: usize, h: usize, r: usize)
     }
 }
 
-fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, padded: &mut [f32]) {
     if w == 0 || h == 0 || r == 0 {
         dst.copy_from_slice(src);
         return;
     }
     let inv = 1.0 / (2 * r + 1) as f32;
     // Zero-padded row: padded[x + r] == src[x]; window for x spans padded[x ..= x + 2r].
-    let mut padded = vec![0.0f32; w + 2 * r];
+    padded.fill(0.0);
     for y in 0..h {
         let row = y * w;
         padded[r..r + w].copy_from_slice(&src[row..row + w]);

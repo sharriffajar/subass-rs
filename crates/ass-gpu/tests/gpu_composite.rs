@@ -139,7 +139,7 @@ fn layer(
         w,
         h,
         stride,
-        alpha,
+        alpha: std::sync::Arc::new(alpha),
         color,
         kind,
     }
@@ -585,7 +585,7 @@ fn cpu_finalized_effect_layer(layer: &GpuEffectLayer) -> RenderedImage {
         w: layer.w,
         h: layer.h,
         stride: w,
-        alpha,
+        alpha: std::sync::Arc::new(alpha),
         color: layer.color,
         kind: layer.kind,
     }

@@ -21,8 +21,8 @@ use unicode_bidi::BidiInfo;
 use crate::cache::{FxHasher64, LayoutCache};
 use crate::fonts::{FontId, Library};
 use crate::parser::{
-    ass_colour_to_rgba_u32, parse_text_runs, ClipShape, KaraokeKind, OverrideTag, ParsedTrack,
-    ScriptInfo, StyleData, TextSegment,
+    ClipShape, KaraokeKind, OverrideTag, ParsedTrack, ScriptInfo, StyleData, TextSegment,
+    ass_colour_to_rgba_u32, parse_text_runs,
 };
 use crate::raster::clip::EventClip;
 use crate::raster::drawing::{DrawingOutline, parse_drawing_outline};
@@ -33,10 +33,10 @@ use anim::{
     transform_progress,
 };
 use bidi_wrap::{
-    annotate_break_opportunities_ext, reorder_visual_line, trim_ascii_spaces,
-    trimmed_width_px, wrap_logical_lines, LogicalGlyph,
+    LogicalGlyph, annotate_break_opportunities_ext, reorder_visual_line, trim_ascii_spaces,
+    trimmed_width_px, wrap_logical_lines,
 };
-use collision::{resolve_collisions, CollisionBox};
+use collision::{CollisionBox, resolve_collisions};
 
 /// 26.6 fixed-point pixel coordinate (`1/64 px` per unit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -86,12 +86,8 @@ pub fn compute_frame_scale(info: &ScriptInfo, cfg: &RenderConfig) -> Option<Fram
         (false, false) => (384.0, 288.0),
     };
     // libass `ass_reconfigure`: frame_content is frame minus configured margins.
-    let content_w = cfg.frame_w as f64
-        - cfg.margins.left as f64
-        - cfg.margins.right as f64;
-    let content_h = cfg.frame_h as f64
-        - cfg.margins.top as f64
-        - cfg.margins.bottom as f64;
+    let content_w = cfg.frame_w as f64 - cfg.margins.left as f64 - cfg.margins.right as f64;
+    let content_h = cfg.frame_h as f64 - cfg.margins.top as f64 - cfg.margins.bottom as f64;
     if content_w <= 0.0 || content_h <= 0.0 {
         return None;
     }
@@ -251,11 +247,8 @@ fn apply_selective_style_override(
 
     let mut requested = if explicit { 0 } else { bits };
     if requested & BIT_STYLE != 0 {
-        requested |= BIT_FONT_NAME
-            | BIT_FONT_SIZE_FIELDS
-            | BIT_COLORS
-            | BIT_BORDER
-            | BIT_ATTRIBUTES;
+        requested |=
+            BIT_FONT_NAME | BIT_FONT_SIZE_FIELDS | BIT_COLORS | BIT_BORDER | BIT_ATTRIBUTES;
     }
     let mut new = base.clone();
     if requested & BIT_FULL_STYLE != 0 {
@@ -617,6 +610,8 @@ pub struct PositionedEvent {
     pub z_cam: f64,
     pub near_plane: f64,
     pub est_scale: f64,
+    /// Event text contains time-varying override tags (`\t`, `\k`, `\move`, `\fad`).
+    pub time_varying: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -807,16 +802,14 @@ fn build_single_event(
     mut layout_cache: Option<&mut LayoutCache>,
 ) -> Option<BuiltEvent> {
     let explicit = crate::parser::event_is_explicit(&ev.effect, &ev.text);
-    let apply_font_scale =
-        !explicit || (cfg.selective_override_bits & (1 << 1)) == 0;
+    let apply_font_scale = !explicit || (cfg.selective_override_bits & (1 << 1)) == 0;
     let event_font_scale = if apply_font_scale {
         cfg.font_scale as f64
     } else {
         1.0
     };
-    let override_active = !explicit
-        && cfg.selective_override_bits != 0
-        && cfg.selective_style_override.is_some();
+    let override_active =
+        !explicit && cfg.selective_override_bits != 0 && cfg.selective_style_override.is_some();
     let override_styles: Option<Vec<StyleData>> = if override_active {
         cfg.selective_style_override.as_ref().map(|user| {
             track
@@ -842,6 +835,7 @@ fn build_single_event(
         .or_else(|| styles_slice.first())?;
     let rel_ms = eval_ms.saturating_sub(ev.start_ms);
     let dur_ms = ev.duration_ms.max(0);
+    let time_varying = crate::cache::event_has_time_tags(&ev.text);
     let segs = parse_text_runs(&ev.text);
 
     // First pass: capture first-wins event-level overrides (\an/\a, \pos/\move, \org, \fad/\fade) and \q.
@@ -1039,11 +1033,23 @@ fn build_single_event(
         });
     }
 
-    let ml = if ev.margin_l > 0 { ev.margin_l } else { base_style.margin_l } as f64
+    let ml = if ev.margin_l > 0 {
+        ev.margin_l
+    } else {
+        base_style.margin_l
+    } as f64
         * fs_scale.scale_x;
-    let mr = if ev.margin_r > 0 { ev.margin_r } else { base_style.margin_r } as f64
+    let mr = if ev.margin_r > 0 {
+        ev.margin_r
+    } else {
+        base_style.margin_r
+    } as f64
         * fs_scale.scale_x;
-    let mv = if ev.margin_v > 0 { ev.margin_v } else { base_style.margin_v } as f64
+    let mv = if ev.margin_v > 0 {
+        ev.margin_v
+    } else {
+        base_style.margin_v
+    } as f64
         * fs_scale.scale_y;
     let (eff_ml, eff_mr, eff_mv) = if cfg.use_margins {
         (
@@ -1149,15 +1155,19 @@ fn build_single_event(
     let mut drawings = Vec::new();
     let mut event_bbox: Option<(f32, f32, f32, f32)> = None;
     let mut collision_rect: Option<(f32, f32, f32, f32)> = None;
-    let expand_bbox = |bb: &mut Option<(f32, f32, f32, f32)>, x0: f32, y0: f32, x1: f32, y1: f32| {
-        *bb = Some(match *bb {
-            None => (x0, y0, x1, y1),
-            Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
-        });
-    };
+    let expand_bbox =
+        |bb: &mut Option<(f32, f32, f32, f32)>, x0: f32, y0: f32, x1: f32, y1: f32| {
+            *bb = Some(match *bb {
+                None => (x0, y0, x1, y1),
+                Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+            });
+        };
 
     let (default_anchor_x, default_anchor_y) = if let Some((px, py)) = meta.pos {
-        ((px * fs_scale.scale_x) as f32, (py * fs_scale.scale_y) as f32)
+        (
+            (px * fs_scale.scale_x) as f32,
+            (py * fs_scale.scale_y) as f32,
+        )
     } else {
         let ax = match col {
             0 => eff_ml as f32,
@@ -1173,7 +1183,7 @@ fn build_single_event(
     };
 
     if has_text {
-        let default_asc_desc = {
+        let default_asc_desc = if visual_lines.iter().any(|line| line.is_empty()) {
             let w = ResolvedStyle::from(base_style).weight();
             lib.resolve_with_embedded_fallback(
                 &base_style.font_name,
@@ -1182,33 +1192,40 @@ fn build_single_event(
                 &track.fonts,
                 cfg.default_family.as_deref(),
             )
-                .and_then(|(id, _, _)| lib.font_bytes_with_embedded(id, &track.fonts))
-                .and_then(|(b, i)| {
-                    let f = FontRef::from_index(&b, i).ok()?;
-                    let (a, d, u) = win_metrics(&f);
-                    let target = base_style.font_size * fs_scale.scale_y * event_font_scale;
-                    let em = target * (u / (a + d).max(1.0));
-                    Some(((a * em / u) as f32, (d * em / u) as f32))
-                })
-                .unwrap_or((24.0, 6.0))
-        };
-        let line_metrics: Vec<(f32, f32, f32)> = visual_lines
-            .iter()
-            .map(|line| {
-                let asc = line
-                    .iter()
-                    .map(|g| g.asc_px)
-                    .fold(0.0f32, f32::max)
-                    .max(if line.is_empty() { default_asc_desc.0 } else { 0.0 });
-                let desc = line
-                    .iter()
-                    .map(|g| g.desc_px)
-                    .fold(0.0f32, f32::max)
-                    .max(if line.is_empty() { default_asc_desc.1 } else { 0.0 });
-                let w = trimmed_width_px(line);
-                (asc, desc, w)
+            .and_then(|(id, _, _)| lib.font_bytes_with_embedded(id, &track.fonts))
+            .and_then(|(b, i)| {
+                let f = FontRef::from_index(&b, i).ok()?;
+                let (a, d, u) = win_metrics(&f);
+                let target = base_style.font_size * fs_scale.scale_y * event_font_scale;
+                let em = target * (u / (a + d).max(1.0));
+                Some(((a * em / u) as f32, (d * em / u) as f32))
             })
-            .collect();
+            .unwrap_or((24.0, 6.0))
+        } else {
+            (0.0, 0.0)
+        };
+        let line_metrics: Vec<(f32, f32, f32)> =
+            visual_lines
+                .iter()
+                .map(|line| {
+                    let asc = line.iter().map(|g| g.asc_px).fold(0.0f32, f32::max).max(
+                        if line.is_empty() {
+                            default_asc_desc.0
+                        } else {
+                            0.0
+                        },
+                    );
+                    let desc = line.iter().map(|g| g.desc_px).fold(0.0f32, f32::max).max(
+                        if line.is_empty() {
+                            default_asc_desc.1
+                        } else {
+                            0.0
+                        },
+                    );
+                    let w = trimmed_width_px(line);
+                    (asc, desc, w)
+                })
+                .collect();
 
         let line_gap = cfg.line_spacing;
         let total_h: f32 = line_metrics.iter().map(|(a, d, _)| a + d).sum::<f32>()
@@ -1438,8 +1455,7 @@ fn build_single_event(
                     karaoke_x0: kx0,
                     karaoke_x1: kx1,
                 });
-                baseline_shear_px +=
-                    fay_eff * (Fixed26_6(g.glyph_adv_26_6).to_f32() as f64);
+                baseline_shear_px += fay_eff * (Fixed26_6(g.glyph_adv_26_6).to_f32() as f64);
                 prev_run = Some((
                     g.font_id,
                     g.faux_bold,
@@ -1463,14 +1479,8 @@ fn build_single_event(
                 .fold(0.0f64, f64::max);
             (max + 0.5).trunc() as i32
         };
-        let border_top = visual_lines
-            .first()
-            .map(|l| line_border_y(l))
-            .unwrap_or(0);
-        let border_bottom = visual_lines
-            .last()
-            .map(|l| line_border_y(l))
-            .unwrap_or(0);
+        let border_top = visual_lines.first().map(|l| line_border_y(l)).unwrap_or(0);
+        let border_bottom = visual_lines.last().map(|l| line_border_y(l)).unwrap_or(0);
         if text_x_max > text_x_min {
             let asc0 = line_metrics.first().map(|m| m.0).unwrap_or(0.0);
             let device_y = block_top + asc0;
@@ -1505,9 +1515,8 @@ fn build_single_event(
         };
         let cbox_w = (cbox[2] - cbox[0]) as f64;
         let cbox_h = (cbox[3] - cbox[1]) as f64;
-        let lrint32 = |v: f64| -> i32 {
-            v.round_ties_even().clamp(i32::MIN as f64, i32::MAX as f64) as i32
-        };
+        let lrint32 =
+            |v: f64| -> i32 { v.round_ties_even().clamp(i32::MIN as f64, i32::MAX as f64) as i32 };
         let adv_26 = lrint32(cbox_w * sx);
         let asc_26 = lrint32((cbox_h - st.pbo * 64.0) * sy);
         let desc_26 = lrint32((st.pbo * 64.0) * sy);
@@ -1600,7 +1609,10 @@ fn build_single_event(
     }
 
     let (org_x, org_y) = if let Some((ox, oy)) = meta.org {
-        ((ox * fs_scale.scale_x) as f32, (oy * fs_scale.scale_y) as f32)
+        (
+            (ox * fs_scale.scale_x) as f32,
+            (oy * fs_scale.scale_y) as f32,
+        )
     } else if meta.pos.is_some() {
         (default_anchor_x, default_anchor_y)
     } else if let Some((bx0, by0, bx1, by1)) = event_bbox {
@@ -1635,6 +1647,7 @@ fn build_single_event(
             z_cam,
             near_plane,
             est_scale,
+            time_varying,
         },
         bbox: event_bbox,
         collision_rect,
@@ -1729,7 +1742,8 @@ impl OutlinePen for BoundsPen {
         self.0.line_to((x as f64, y as f64));
     }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.0.quad_to((cx0 as f64, cy0 as f64), (x as f64, y as f64));
+        self.0
+            .quad_to((cx0 as f64, cy0 as f64), (x as f64, y as f64));
     }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
         self.0.curve_to(
@@ -1841,11 +1855,7 @@ fn shape_paragraph(
             & crate::parser::feature_mask(crate::parser::ASS_FEATURE_BIDI_BRACKETS).unwrap_or(0))
             != 0,
     };
-    let bidi = BidiInfo::new_with_data_source(
-        &bidi_data,
-        &text,
-        Some(unicode_bidi::Level::ltr()),
-    );
+    let bidi = BidiInfo::new_with_data_source(&bidi_data, &text, Some(unicode_bidi::Level::ltr()));
     let mut levels: Vec<u8> = Vec::with_capacity(para.len());
     let mut byte_pos = 0usize;
     for sc in para {
@@ -1943,8 +1953,7 @@ fn shape_paragraph(
         let sy = st0.scale_y / 100.0;
         let upem_to_px_y = em_size_px / upem;
         let upem_to_px_x = upem_to_px_y * sx;
-        let spacing_px =
-            st0.spacing * fs_scale.scale_x * global_font_scale * (st0.scale_x / 100.0);
+        let spacing_px = st0.spacing * fs_scale.scale_x * global_font_scale * (st0.scale_x / 100.0);
         let asc_px = (ascent * em_size_px / upem * sy) as f32;
         let desc_px = (descent * em_size_px / upem * sy) as f32;
 
@@ -2053,7 +2062,10 @@ fn style_breaks_baseline_shear(a: &ResolvedStyle, b: &ResolvedStyle) -> bool {
 }
 
 fn win_metrics(font: &FontRef<'_>) -> (f64, f64, f64) {
-    let upem = font.head().map(|h| h.units_per_em() as f64).unwrap_or(1000.0);
+    let upem = font
+        .head()
+        .map(|h| h.units_per_em() as f64)
+        .unwrap_or(1000.0);
     if let Ok(os2) = font.os2() {
         let asc = os2.us_win_ascent() as f64;
         let desc = os2.us_win_descent() as f64;
@@ -2175,7 +2187,11 @@ mod tests {
             &def,
         );
         assert_eq!(st.primary_colour, 0x4000_00FF);
-        st.apply_tag(&OverrideTag::Reset(Some("Alt".into())), &[def.clone(), alt], &def);
+        st.apply_tag(
+            &OverrideTag::Reset(Some("Alt".into())),
+            &[def.clone(), alt],
+            &def,
+        );
         assert_eq!(st.primary_colour, 0x0000_FF00);
     }
 
@@ -2214,11 +2230,7 @@ mod tests {
             .collect();
         assert!(fills.contains(&0xFF00_0000));
         assert!(fills.contains(&0xFFFF_FF00));
-        let sizes: Vec<f32> = frame
-            .events
-            .iter()
-            .map(|e| e.glyphs[0].size_px)
-            .collect();
+        let sizes: Vec<f32> = frame.events.iter().map(|e| e.glyphs[0].size_px).collect();
         let big = sizes.iter().copied().fold(0.0f32, f32::max);
         let small = sizes.iter().copied().fold(f32::INFINITY, f32::min);
         assert!(big > small * 4.0);
@@ -2288,11 +2300,17 @@ mod tests {
 
         let cached_100 = layout_frame_cached(&lib, &track, &cfg, 100, &mut cache);
         assert_eq!(cache.len(), 3);
-        assert_eq!(snapshot(&cached_100), snapshot(&layout_frame(&lib, &track, &cfg, 100)));
+        assert_eq!(
+            snapshot(&cached_100),
+            snapshot(&layout_frame(&lib, &track, &cfg, 100))
+        );
 
         let cached_600 = layout_frame_cached(&lib, &track, &cfg, 600, &mut cache);
         assert_eq!(cache.len(), 4, "only the scale-tween event should miss");
-        assert_eq!(snapshot(&cached_600), snapshot(&layout_frame(&lib, &track, &cfg, 600)));
+        assert_eq!(
+            snapshot(&cached_600),
+            snapshot(&layout_frame(&lib, &track, &cfg, 600))
+        );
 
         let (e0a, e0b) = (&cached_100.events[0], &cached_600.events[0]);
         assert_eq!(
