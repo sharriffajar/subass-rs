@@ -3,6 +3,7 @@
 #![allow(non_camel_case_types, non_snake_case)]
 
 use std::ffi::{c_char, c_double, c_int, c_longlong, c_uchar, c_void};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use ass_core::{Library, RenderConfig, Renderer};
@@ -20,6 +21,8 @@ pub const TRACK_TYPE_SSA: c_int = 2;
 /// Opaque library handle (`Send + Sync` interior state behind `Arc<RwLock<Library>>`).
 pub struct ASS_Library {
     pub inner: Arc<RwLock<Library>>,
+    pub style_overrides: RwLock<Vec<String>>,
+    pub extract_fonts: AtomicBool,
 }
 
 /// Opaque renderer handle (`!Sync`, one thread per renderer).

@@ -20,7 +20,7 @@ pub struct CollisionBox {
 pub fn resolve_collisions(
     items: &[CollisionBox],
     total_slots: usize,
-    frame_h: f32,
+    _frame_h: f32,
     reverse: bool,
 ) -> Vec<f32> {
     let mut shifts = vec![0.0f32; total_slots];
@@ -98,17 +98,6 @@ pub fn resolve_collisions(
             if !moved {
                 break;
             }
-        }
-
-        if shift_down {
-            let max_y1 = (frame_h - it.margin_v).max(h);
-            if y1 > max_y1 {
-                y1 = max_y1;
-                y0 = y1 - h;
-            }
-        } else if y0 < it.margin_v {
-            y0 = it.margin_v;
-            y1 = y0 + h;
         }
 
         shifts[it.out_slot] = y0 - it.y0;

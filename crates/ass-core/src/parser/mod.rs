@@ -152,6 +152,9 @@ pub struct StyleData {
     pub margin_r: i32,
     pub margin_v: i32,
     pub encoding: i32,
+    pub blur: f64,
+    pub justify: i32,
+    pub treat_fontname_as_pattern: bool,
 }
 
 impl Default for StyleData {
@@ -180,6 +183,9 @@ impl Default for StyleData {
             margin_r: 10,
             margin_v: 10,
             encoding: 1,
+            blur: 0.0,
+            justify: 0,
+            treat_fontname_as_pattern: false,
         }
     }
 }
@@ -215,6 +221,22 @@ pub struct TrackPriv {
     pub seen_order_set: HashSet<i64>,
     pub fonts: Vec<EmbeddedFont>,
     pub total_font_bytes: usize,
+    pub feature_flags: u32,
+}
+
+/// `ASS_Feature` enum values from `ass.h`.
+pub const ASS_FEATURE_INCOMPATIBLE_EXTENSIONS: i32 = 0;
+pub const ASS_FEATURE_BIDI_BRACKETS: i32 = 1;
+pub const ASS_FEATURE_WHOLE_TEXT_LAYOUT: i32 = 2;
+pub const ASS_FEATURE_WRAP_UNICODE: i32 = 3;
+
+/// Bitmask helper matching libass `FEATURE_MASK`.
+pub const fn feature_mask(feature: i32) -> Option<u32> {
+    if feature < 0 || feature >= 32 {
+        None
+    } else {
+        Some(1u32 << (feature as u32))
+    }
 }
 
 impl TrackPriv {
@@ -223,6 +245,29 @@ impl TrackPriv {
             check_readorder: true,
             ..Self::default()
         }
+    }
+
+    /// Toggle an `ASS_Feature`, mirroring `ass_track_set_feature`; returns false for unknown features.
+    pub fn set_feature(&mut self, feature: i32, enable: bool) -> bool {
+        let Some(mask) = feature_mask(feature) else {
+            return false;
+        };
+        let supported = feature_mask(ASS_FEATURE_BIDI_BRACKETS).unwrap_or(0)
+            | feature_mask(ASS_FEATURE_WHOLE_TEXT_LAYOUT).unwrap_or(0)
+            | feature_mask(ASS_FEATURE_WRAP_UNICODE).unwrap_or(0);
+        let requested = if feature == ASS_FEATURE_INCOMPATIBLE_EXTENSIONS {
+            supported
+        } else if mask & supported != 0 {
+            mask
+        } else {
+            return false;
+        };
+        if enable {
+            self.feature_flags |= requested;
+        } else {
+            self.feature_flags &= !requested;
+        }
+        true
     }
 
     pub fn record_read_order(&mut self, read_order: i64) -> bool {
@@ -253,6 +298,7 @@ pub struct ParsedTrack {
     pub styles: Vec<StyleData>,
     pub events: Vec<EventData>,
     pub fonts: Vec<EmbeddedFont>,
+    pub features: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,9 +336,164 @@ fn decode_script_text(input: &[u8]) -> std::borrow::Cow<'_, str> {
     String::from_utf8_lossy(input)
 }
 
+fn legacy_encoding_for_label(label: &str) -> Option<&'static encoding_rs::Encoding> {
+    let norm = label.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    match norm.as_str() {
+        "utf-8" | "utf8" => return Some(encoding_rs::UTF_8),
+        "utf-16le" | "utf16le" | "ucs-2le" => return Some(encoding_rs::UTF_16LE),
+        "utf-16be" | "utf16be" | "ucs-2be" => return Some(encoding_rs::UTF_16BE),
+        "shift-jis" | "sjis" | "ms-kanji" | "cp932" | "ms932" | "windows-31j" | "csshiftjis" => {
+            return Some(encoding_rs::SHIFT_JIS);
+        }
+        "gbk" | "gb2312" | "cp936" | "ms936" | "gb18030" => return Some(encoding_rs::GBK),
+        "big5" | "big5-hkscs" | "cp950" => return Some(encoding_rs::BIG5),
+        "euc-kr" | "euckr" | "cp949" | "ks-c-5601-1987" | "ksc5601" => {
+            return Some(encoding_rs::EUC_KR);
+        }
+        "windows-1252" | "cp1252" | "latin1" | "iso-8859-1" | "iso8859-1" => {
+            return Some(encoding_rs::WINDOWS_1252);
+        }
+        "windows-1250" | "cp1250" | "iso-8859-2" => return Some(encoding_rs::WINDOWS_1250),
+        "windows-1251" | "cp1251" | "iso-8859-5" => return Some(encoding_rs::WINDOWS_1251),
+        "windows-1253" | "cp1253" | "iso-8859-7" => return Some(encoding_rs::WINDOWS_1253),
+        "windows-1254" | "cp1254" | "iso-8859-9" => return Some(encoding_rs::WINDOWS_1254),
+        "windows-1255" | "cp1255" | "iso-8859-8" => return Some(encoding_rs::WINDOWS_1255),
+        "windows-1256" | "cp1256" | "iso-8859-6" => return Some(encoding_rs::WINDOWS_1256),
+        "windows-1257" | "cp1257" | "iso-8859-13" => return Some(encoding_rs::WINDOWS_1257),
+        "windows-1258" | "cp1258" => return Some(encoding_rs::WINDOWS_1258),
+        _ => {}
+    }
+    encoding_rs::Encoding::for_label(label.trim().as_bytes())
+}
+
+/// Decode script bytes using an explicit iconv-style codepage label.
+///
+/// Returns `None` for unknown labels or undecodable input, matching libass iconv failure.
+pub fn decode_script_text_with_codepage(input: &[u8], codepage: Option<&str>) -> Option<String> {
+    let Some(label) = codepage.filter(|s| !s.trim().is_empty()) else {
+        return Some(decode_script_text(input).into_owned());
+    };
+    let enc = legacy_encoding_for_label(label)?;
+    let (decoded, had_errors) = enc.decode_without_bom_handling(input);
+    if had_errors {
+        return None;
+    }
+    let text = decoded.into_owned();
+    Some(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_string())
+}
+
+/// True when an event has hard override tags that selective style overrides must not touch.
+///
+/// Mirrors libass `ass_event_has_hard_overrides` (`\pos`, `\move`, `\clip`, `\iclip`, `\org`,
+/// `\pbo`, any `\p...` tag inside `{...}`).
+pub fn event_has_hard_overrides(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == b'{' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'}' {
+                if bytes[i] == b'\\' {
+                    let rest = &bytes[i + 1..];
+                    if rest.starts_with(b"pos")
+                        || rest.starts_with(b"move")
+                        || rest.starts_with(b"clip")
+                        || rest.starts_with(b"iclip")
+                        || rest.starts_with(b"org")
+                        || rest.starts_with(b"pbo")
+                        || rest.starts_with(b"p")
+                    {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+            i = i.saturating_add(1);
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// True when libass would mark the event as explicit (hard overrides or scroll/banner effect).
+pub fn event_is_explicit(effect: &str, text: &str) -> bool {
+    effect.starts_with("Banner;")
+        || effect.starts_with("Scroll up;")
+        || effect.starts_with("Scroll down;")
+        || event_has_hard_overrides(text)
+}
+
 /// Parse a full ASS/SSA script (UTF-8, UTF-16LE/BE BOM, lossy fallback).
 pub fn parse_script(input: &[u8]) -> ParsedTrack {
     let text = decode_script_text(input);
+    parse_script_text(&text)
+}
+
+/// Parse a full ASS/SSA script with an explicit iconv-style codepage.
+pub fn parse_script_with_codepage(input: &[u8], codepage: Option<&str>) -> Option<ParsedTrack> {
+    let text = decode_script_text_with_codepage(input, codepage)?;
+    Some(parse_script_text(&text))
+}
+
+/// Parse only style definitions from a script fragment (`ass_read_styles`).
+pub fn parse_styles_with_codepage(
+    input: &[u8],
+    codepage: Option<&str>,
+) -> Option<Vec<StyleData>> {
+    let text = decode_script_text_with_codepage(input, codepage)?;
+    let mut section = Section::V4PlusStyles;
+    let mut style_format: Vec<String> = Vec::new();
+    let mut styles = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.len() > MAX_LINE_BYTES {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let hdr = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            section = match hdr.as_str() {
+                "v4+ styles" => Section::V4PlusStyles,
+                "v4 styles" => Section::V4Styles,
+                _ => Section::None,
+            };
+            style_format.clear();
+            continue;
+        }
+        match section {
+            Section::V4PlusStyles => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
+                    style_format = rest
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                } else if let Some(rest) = strip_prefix_ci(trimmed, "style:") {
+                    styles.push(parse_style_line(rest, &style_format, false));
+                }
+            }
+            Section::V4Styles => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
+                    style_format = rest
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                } else if let Some(rest) = strip_prefix_ci(trimmed, "style:") {
+                    styles.push(parse_style_line(rest, &style_format, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(styles)
+}
+
+fn parse_script_text(text: &str) -> ParsedTrack {
     let mut track = ParsedTrack::default();
     let mut section = Section::None;
     let mut style_format: Vec<String> = Vec::new();
@@ -433,6 +634,11 @@ pub fn ass_colour_to_rgba_u32(ass_aabbggrr: u32) -> u32 {
     let g = (ass_aabbggrr >> 8) & 0xFF;
     let r = ass_aabbggrr & 0xFF;
     (r << 24) | (g << 16) | (b << 8) | a
+}
+
+/// Convert C ABI `0xRRGGBBAA` back into internal ASS `0xAABBGGRR`.
+pub fn rgba_u32_to_ass_colour(rgba: u32) -> u32 {
+    ass_colour_to_rgba_u32(rgba)
 }
 
 /// Strip `{...}` override blocks for the Fase 0 plain-text vertical slice.
@@ -832,6 +1038,67 @@ mod tests {
             assert!(ts.iter().any(|t| matches!(t, OverrideTag::KaraokeStart(25))));
             assert!(ts.iter().any(|t| matches!(t, OverrideTag::Karaoke { kind: KaraokeKind::Outline, duration_cs: 80 })));
         }
+    }
+
+    #[test]
+    fn legacy_codepages_decode_and_parse() {
+        let header = "[Script Info]\r\nPlayResX: 1280\r\nPlayResY: 720\r\n[V4+ Styles]\r\nStyle: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,";
+        for (label, text) in [
+            ("SHIFT_JIS", "日本語テスト"),
+            ("WINDOWS-1252", "café résumé"),
+            ("GBK", "中文字幕"),
+            ("EUC-KR", "한국어 자막"),
+        ] {
+            let (encoded, _, had_errors) = match label {
+                "SHIFT_JIS" => encoding_rs::SHIFT_JIS.encode(text),
+                "WINDOWS-1252" => encoding_rs::WINDOWS_1252.encode(text),
+                "GBK" => encoding_rs::GBK.encode(text),
+                _ => encoding_rs::EUC_KR.encode(text),
+            };
+            assert!(!had_errors);
+            let mut bytes = header.as_bytes().to_vec();
+            bytes.extend_from_slice(&encoded);
+            bytes.extend_from_slice(b"\r\n");
+            let track = parse_script_with_codepage(&bytes, Some(label))
+                .unwrap_or_else(|| panic!("decode failed for {label}"));
+            assert_eq!(track.events.len(), 1, "{label}");
+            assert_eq!(track.events[0].text, text, "{label}");
+        }
+        assert!(parse_script_with_codepage(header.as_bytes(), Some("NO_SUCH_ENCODING")).is_none());
+        // 0x81 is a Shift-JIS lead byte; 0x20 is not a valid trail byte.
+        assert!(parse_script_with_codepage(&[0x81, 0x20], Some("SHIFT_JIS")).is_none());
+    }
+
+    #[test]
+    fn hard_override_detection_matches_libass() {
+        assert!(!event_has_hard_overrides("plain {\\i1}italic{\\b1}bold"));
+        assert!(event_has_hard_overrides("{\\pos(10,20)}positioned"));
+        assert!(event_has_hard_overrides("{\\move(0,0,10,10)}moving"));
+        assert!(event_has_hard_overrides("{\\clip(0,0,10,10)}clipped"));
+        assert!(event_has_hard_overrides("{\\iclip(m 0 0 l 1 1)}icl"));
+        assert!(event_has_hard_overrides("{\\org(10,20)}org"));
+        assert!(event_has_hard_overrides("{\\p1}m 0 0 l 1 1{\\p0}"));
+        assert!(event_is_explicit("Banner;0;0;50", "plain"));
+        assert!(event_is_explicit("Scroll up;0;100;1000;50", "plain"));
+        assert!(!event_is_explicit("", "plain"));
+    }
+
+    #[test]
+    fn styles_fragment_and_track_features() {
+        let frag = b"[V4+ Styles]\r\nFormat: Name, Fontname, Fontsize\r\nStyle: Extra,DejaVu Sans,33\r\n[Events]\r\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\r\nStyle: Ignored,Liberation Sans,10\r\n";
+        let styles = parse_styles_with_codepage(frag, None).unwrap();
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].name, "Extra");
+        assert_eq!(styles[0].font_name, "DejaVu Sans");
+        assert_eq!(styles[0].font_size, 33.0);
+
+        let mut p = TrackPriv::new();
+        assert!(p.set_feature(0, true));
+        assert_eq!(p.feature_flags, 0b1110);
+        assert!(p.set_feature(ASS_FEATURE_WRAP_UNICODE, false));
+        assert_eq!(p.feature_flags, 0b0110);
+        assert!(!p.set_feature(-1, true));
+        assert!(!p.set_feature(99, true));
     }
 
     #[test]

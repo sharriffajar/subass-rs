@@ -1,0 +1,19 @@
+[Script Info]
+Title: Event margin columns override styles
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,100,100,60,1
+Style: Left,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,1,120,120,80,1
+Style: Right,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,3,120,120,80,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,200,200,120,,Event margins override the style margins for centered wrapped dialogue text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Style margins apply when event margins are zero and wrap this centered line
+Dialogue: 0,0:00:00.00,0:00:05.00,Left,,60,240,140,,Left aligned event with custom left and right margins
+Dialogue: 0,0:00:00.00,0:00:05.00,Right,,240,60,160,,Right aligned event with custom left and right margins

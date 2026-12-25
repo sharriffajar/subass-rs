@@ -186,6 +186,11 @@ impl Library {
         self.font_generation = self.font_generation.wrapping_add(1);
     }
 
+    /// Number of faces currently registered from `ass_add_font` / extracted `[Fonts]`.
+    pub fn memory_font_count(&self) -> usize {
+        self.mem_bytes.len()
+    }
+
     /// Resolve a font face by name, weight, and italic, preferring track-embedded `[Fonts]`.
     pub fn resolve_with_embedded(
         &self,
@@ -194,15 +199,44 @@ impl Library {
         italic: bool,
         embedded: &[EmbeddedFont],
     ) -> Option<(FontId, u16, bool)> {
+        self.resolve_with_embedded_fallback(family, weight, italic, embedded, None)
+    }
+
+    /// Resolve a font face, using `default_family` before the arbitrary first-face fallback.
+    pub fn resolve_with_embedded_fallback(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        embedded: &[EmbeddedFont],
+        default_family: Option<&str>,
+    ) -> Option<(FontId, u16, bool)> {
         let target = family.trim().to_ascii_lowercase();
         if let Some((idx, w, it)) = match_embedded(&target, weight, italic, embedded) {
             return Some((FontId::track_embedded(idx as u32), w, it));
         }
-        let face = self.resolve(family, weight, italic)?;
+        if let Some(face) = self.find_match(family, weight, italic) {
+            return Some((face.id, face.weight, face.italic));
+        }
+        if let Some(def) = default_family.map(str::trim).filter(|s| !s.is_empty()) {
+            let def_lower = def.to_ascii_lowercase();
+            if let Some((idx, w, it)) = match_embedded(&def_lower, weight, italic, embedded) {
+                return Some((FontId::track_embedded(idx as u32), w, it));
+            }
+            if let Some(face) = self.find_match(def, weight, italic) {
+                return Some((face.id, face.weight, face.italic));
+            }
+        }
+        let face = self.faces.first()?;
         Some((face.id, face.weight, face.italic))
     }
 
     pub fn resolve(&self, family: &str, weight: u16, italic: bool) -> Option<&FontFace> {
+        self.find_match(family, weight, italic)
+            .or_else(|| self.faces.first())
+    }
+
+    fn find_match(&self, family: &str, weight: u16, italic: bool) -> Option<&FontFace> {
         if self.faces.is_empty() {
             return None;
         }
@@ -227,7 +261,7 @@ impl Library {
                 return Some(face);
             }
         }
-        self.faces.first()
+        None
     }
 
     /// Check whether a font face maps `ch` to a non-zero glyph (lazily parses `cmap`).
@@ -667,12 +701,24 @@ fn default_system_font_dirs() -> Vec<PathBuf> {
 
 fn alias_candidates(lower_name: &str) -> &'static [&'static str] {
     match lower_name {
-        "sans-serif" | "arial" | "helvetica" => {
+        "sans-serif" | "arial" | "arial narrow" | "helvetica" | "helvetica neue" | "tahoma"
+        | "verdana" | "calibri" | "candara" | "segoe ui" | "sf pro text" | "sf pro display"
+        | "lucida grande" | "trebuchet ms" | "geneva" | "noto sans" => {
             &["liberation sans", "dejavu sans", "noto sans"]
         }
-        "serif" | "times new roman" => &["liberation serif", "dejavu serif", "noto serif"],
-        "monospace" | "courier new" => &["liberation mono", "dejavu sans mono"],
-        "ms gothic" | "meiryo" | "yu gothic" => &["ipagothic", "noto sans cjk jp", "wqy-zenhei"],
+        "serif" | "times" | "times new roman" | "georgia" | "cambria" | "garamond"
+        | "palatino" | "palatino linotype" | "book antiqua" | "noto serif" => {
+            &["liberation serif", "dejavu serif", "noto serif"]
+        }
+        "monospace" | "courier" | "courier new" | "consolas" | "menlo" | "monaco"
+        | "lucida console" | "dejavu sans mono" | "liberation mono" => {
+            &["liberation mono", "dejavu sans mono", "courier new"]
+        }
+        "ms gothic" | "ms pgothic" | "ms mincho" | "ms pmincho" | "meiryo" | "yu gothic"
+        | "yu mincho" | "noto sans cjk jp" | "noto serif cjk jp" | "source han sans"
+        | "source han sans jp" | "hiragino kaku gothic pro" | "hiragino sans" | "simsun"
+        | "simhei" | "microsoft yahei" | "pingfang sc" | "malgun gothic" | "gulim" | "batang"
+        | "mingliu" => &["ipagothic", "ipa gothic", "noto sans cjk jp", "wqy-zenhei"],
         _ => &[],
     }
 }
@@ -784,6 +830,37 @@ mod tests {
         );
 
         assert!(system_font_dirs_for("plan9", &|_| None).is_empty());
+    }
+
+    #[test]
+    fn aliases_default_family_and_memory_font_counting() {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts");
+        let mut lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![fonts.clone()],
+            ..Default::default()
+        });
+        let dejavu_id = lib.find_match("DejaVu Sans", 400, false).unwrap().id;
+        let (id, _, _) = lib
+            .resolve_with_embedded_fallback("No Such Family", 400, false, &[], Some("DejaVu Sans"))
+            .unwrap();
+        assert_eq!(id, dejavu_id);
+        let (alias_id, _, _) = lib
+            .resolve_with_embedded_fallback("Segoe UI", 400, false, &[], None)
+            .unwrap();
+        let liber_id = lib.find_match("Liberation Sans", 400, false).unwrap().id;
+        assert_eq!(alias_id, liber_id);
+        let (cjk_id, _, _) = lib
+            .resolve_with_embedded_fallback("MS Gothic", 400, false, &[], None)
+            .unwrap();
+        let ipa_id = lib.find_match("IPAGothic", 400, false).unwrap().id;
+        assert_eq!(cjk_id, ipa_id);
+        assert_eq!(lib.memory_font_count(), 0);
+        let bytes = fs::read(fonts.join("LiberationSans-Regular.ttf")).unwrap();
+        assert!(lib.add_memory_font("TestFont", bytes));
+        assert_eq!(lib.memory_font_count(), 1);
+        lib.clear_memory_fonts();
+        assert_eq!(lib.memory_font_count(), 0);
     }
 
     #[test]

@@ -1,0 +1,17 @@
+[Script Info]
+Title: Letter spacing with scaling and wraps
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,170)\fsp8\fscx110\fscy90}Wide spaced scaled
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,330)\fsp-2.5}Negative spacing text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,490)\fsp4\fs60\fscx80\fscy120}Tall spaced big
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\an2\fsp6}Spaced long line that wraps with margins and spacing applied to words

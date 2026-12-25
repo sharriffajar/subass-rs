@@ -1,0 +1,17 @@
+[Script Info]
+Title: Underline strike bold italic combinations
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,46,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,180)\b1}Bold {\b0}normal {\b900}heavy
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,320)\i1}Italic {\i0}upright {\u1}underlined
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,460)\s1}struck {\s0}{\u1\s1}both
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,580)\u1\s1\b1\i1}all attributes

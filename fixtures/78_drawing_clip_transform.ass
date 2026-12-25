@@ -1,0 +1,16 @@
+[Script Info]
+Title: Drawings with clips and transforms
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,240)\p1\frz20}m -120 -80 l 120 -80 120 80 -120 80{\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,240)\p1\fax0.3\fay-0.15\clip(700,120,1100,380)}m -120 -80 l 120 -80 120 80 -120 80{\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,520)\p1\fry25\frx-15}m -140 -70 l 140 -70 140 70 -140 70{\p0}

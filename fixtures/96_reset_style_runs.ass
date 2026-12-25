@@ -1,0 +1,17 @@
+[Script Info]
+Title: Reset named style and inline after reset
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+Style: Fancy,DejaVu Sans,46,&H0080FF80,&H0000FFFF,&H004020A0,&H80000000,1,1,0,0,100,100,0,0,1,5,2,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,160)\b1\i1\c&H00FFFF&\frz10}Fancy overrides{\rFancy} reset named Fancy{\r} reset default
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,330)\fs64\bord6\shad4}{\rFancy\fs32} reset then inline size
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,500)\fnDejaVu Sans\c&HFF8080&}{\r}X resets default font

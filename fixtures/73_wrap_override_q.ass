@@ -1,0 +1,18 @@
+[Script Info]
+Title: Per-event wrap style override
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,300,300,50,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\q1}This is a long event line for greedy wrap override q one with enough words to wrap
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\an8\q3}Balance these words across wrapped lines using smart bottom wrap override q three
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\an7\q2}No wrap\Nhard break only
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\an1\q0}This is a long event line for normal wrap override q zero with several words

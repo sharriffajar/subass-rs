@@ -6,6 +6,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "02_pos_an1_9"
 file = "02_pos_an1_9.ass"
@@ -13,6 +16,9 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "03_bord_shad_box3"
@@ -22,6 +28,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "04_wrap_styles_0_3"
 file = "04_wrap_styles_0_3.ass"
@@ -29,6 +38,9 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "05_trailing_space_vs_h"
@@ -38,6 +50,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "06_cjk_latin_fallback"
 file = "06_cjk_latin_fallback.ass"
@@ -45,6 +60,9 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "07_bidi_arabic_ot"
@@ -54,6 +72,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "08_embedded_fonts_uu"
 file = "08_embedded_fonts_uu.ass"
@@ -61,6 +82,9 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "09_drawing_p1_spline"
@@ -70,6 +94,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "10_transform_3d_org"
 file = "10_transform_3d_org.ass"
@@ -77,6 +104,9 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "11_anim_t_move_fad"
@@ -86,6 +116,9 @@ width = 1280
 height = 720
 timestamps_ms = [1500]
 
+
+
+
 [[fixture]]
 name = "12_blur_be_large_sigma"
 file = "12_blur_be_large_sigma.ass"
@@ -93,6 +126,9 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "13_clip_rect_vector"
@@ -102,6 +138,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "14_karaoke_k_kf_rtl"
 file = "14_karaoke_k_kf_rtl.ass"
@@ -109,6 +148,9 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1400]
+
+
+
 
 [[fixture]]
 name = "15_collisions_normal"
@@ -118,6 +160,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "16_heavy_typeset_combo"
 file = "16_heavy_typeset_combo.ass"
@@ -125,6 +170,9 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1800]
+
+
+
 
 [[fixture]]
 name = "17_v11_p2_ko_kt"
@@ -134,6 +182,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000, 2500]
 
+
+
+
 [[fixture]]
 name = "18_v11_collisions_reverse"
 file = "18_v11_collisions_reverse.ass"
@@ -141,6 +192,9 @@ category = "typesetting"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "19_dialogue_dynamic"
@@ -150,6 +204,9 @@ width = 1280
 height = 720
 timestamps_ms = [200, 700, 1500]
 
+
+
+
 [[fixture]]
 name = "20_v4_styles_legacy"
 file = "20_v4_styles_legacy.ass"
@@ -157,6 +214,9 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
 
 [[fixture]]
 name = "21_v11_semi_border_alpha"
@@ -166,6 +226,9 @@ width = 1280
 height = 720
 timestamps_ms = [1000]
 
+
+
+
 [[fixture]]
 name = "22_v11_legacy_a_alignment"
 file = "22_v11_legacy_a_alignment.ass"
@@ -173,3 +236,635 @@ category = "dialogue"
 width = 1280
 height = 720
 timestamps_ms = [1000]
+
+
+
+
+[[fixture]]
+name = "23_codepage_shift_jis"
+file = "23_codepage_shift_jis.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+codepage = "SHIFT_JIS"
+
+
+
+
+[[fixture]]
+name = "24_codepage_windows1252"
+file = "24_codepage_windows1252.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+codepage = "WINDOWS-1252"
+
+[[fixture]]
+name = "25_align_1_bottom_left"
+file = "25_align_1_bottom_left.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "26_align_2_bottom_center"
+file = "26_align_2_bottom_center.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "27_align_3_bottom_right"
+file = "27_align_3_bottom_right.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "28_align_4_mid_left"
+file = "28_align_4_mid_left.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "29_align_5_mid_center"
+file = "29_align_5_mid_center.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "30_align_6_mid_right"
+file = "30_align_6_mid_right.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "31_align_7_top_left"
+file = "31_align_7_top_left.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "32_align_8_top_center"
+file = "32_align_8_top_center.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "33_align_9_top_right"
+file = "33_align_9_top_right.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "34_colors_override"
+file = "34_colors_override.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "35_alpha_channels"
+file = "35_alpha_channels.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "36_borders_aniso"
+file = "36_borders_aniso.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "37_scaled_border_no"
+file = "37_scaled_border_no.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "38_scale_spacing"
+file = "38_scale_spacing.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "39_angle_rotate"
+file = "39_angle_rotate.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "40_underline_strike"
+file = "40_underline_strike.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "41_reset_named"
+file = "41_reset_named.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "42_multiline_breaks"
+file = "42_multiline_breaks.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "43_wrap_style1"
+file = "43_wrap_style1.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "44_wrap_style3"
+file = "44_wrap_style3.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "45_wrap_cjk"
+file = "45_wrap_cjk.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "46_bidi_mixed"
+file = "46_bidi_mixed.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "47_drawing_boxes"
+file = "47_drawing_boxes.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "48_drawing_p2_p3"
+file = "48_drawing_p2_p3.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "49_move_anim"
+file = "49_move_anim.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [800, 2000, 3200]
+
+[[fixture]]
+name = "50_fade_complex"
+file = "50_fade_complex.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [500, 1500, 3000]
+
+[[fixture]]
+name = "51_tween_color"
+file = "51_tween_color.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [500, 1500, 3200]
+
+[[fixture]]
+name = "52_tween_scale_rot"
+file = "52_tween_scale_rot.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [600, 1800, 3200]
+
+[[fixture]]
+name = "53_tween_border_blur"
+file = "53_tween_border_blur.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [800, 2200]
+
+[[fixture]]
+name = "54_clip_vector_inverse"
+file = "54_clip_vector_inverse.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "55_karaoke_variants"
+file = "55_karaoke_variants.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [900, 1700, 2600]
+
+[[fixture]]
+name = "56_collisions_stack"
+file = "56_collisions_stack.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [300, 1200, 2600]
+
+[[fixture]]
+name = "57_layers_overlap"
+file = "57_layers_overlap.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "58_layoutres_scale"
+file = "58_layoutres_scale.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "59_borderstyle3_multiline"
+file = "59_borderstyle3_multiline.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "60_blur_mix"
+file = "60_blur_mix.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "61_fallback_greek_cyrillic"
+file = "61_fallback_greek_cyrillic.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "62_fallback_cjk_mixed"
+file = "62_fallback_cjk_mixed.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "63_font_alias_fallback"
+file = "63_font_alias_fallback.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "64_fs_scale_reset"
+file = "64_fs_scale_reset.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "65_anim_t_accel"
+file = "65_anim_t_accel.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [700, 1600, 2800]
+
+[[fixture]]
+name = "66_anim_move_fade_complex"
+file = "66_anim_move_fade_complex.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [300, 1000, 2200, 3400]
+
+[[fixture]]
+name = "67_color_alpha_tween"
+file = "67_color_alpha_tween.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [600, 1500, 2900]
+
+[[fixture]]
+name = "68_nonuniform_shear"
+file = "68_nonuniform_shear.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "69_rotate3d_org"
+file = "69_rotate3d_org.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "70_rotate3d_combo"
+file = "70_rotate3d_combo.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "71_legacy_a_values"
+file = "71_legacy_a_values.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "72_pos_an_order"
+file = "72_pos_an_order.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "73_wrap_override_q"
+file = "73_wrap_override_q.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "74_hardspace_trim"
+file = "74_hardspace_trim.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "75_drawing_pbo"
+file = "75_drawing_pbo.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "76_drawing_splines"
+file = "76_drawing_splines.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "77_drawing_p4_scale"
+file = "77_drawing_p4_scale.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "78_drawing_clip_transform"
+file = "78_drawing_clip_transform.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "79_karaoke_colors"
+file = "79_karaoke_colors.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [600, 1300, 2200]
+
+[[fixture]]
+name = "80_fade_boundaries"
+file = "80_fade_boundaries.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [100, 500, 1100, 2400, 3500, 4200]
+
+[[fixture]]
+name = "81_t_timing_bounds"
+file = "81_t_timing_bounds.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [500, 900, 1500, 2500, 3900]
+
+[[fixture]]
+name = "82_spacing_scaled"
+file = "82_spacing_scaled.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "83_faux_bold_italic"
+file = "83_faux_bold_italic.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "84_underline_transform"
+file = "84_underline_transform.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "85_multistyle_track"
+file = "85_multistyle_track.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "86_multistyle_wrap"
+file = "86_multistyle_wrap.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "87_event_margins"
+file = "87_event_margins.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "88_frame_960x540"
+file = "88_frame_960x540.ass"
+category = "dialogue"
+width = 960
+height = 540
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "89_layoutres_blur"
+file = "89_layoutres_blur.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "90_shadow_neg_alpha"
+file = "90_shadow_neg_alpha.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "91_zero_outline"
+file = "91_zero_outline.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "92_bidi_brackets_hebrew"
+file = "92_bidi_brackets_hebrew.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "93_bidi_wrap_rtl"
+file = "93_bidi_wrap_rtl.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "94_clip_tween"
+file = "94_clip_tween.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [600, 1500, 2900]
+
+[[fixture]]
+name = "95_clip_vector_scale"
+file = "95_clip_vector_scale.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "96_reset_style_runs"
+file = "96_reset_style_runs.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "97_fe_fn_reset"
+file = "97_fe_fn_reset.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "98_border_box_scale"
+file = "98_border_box_scale.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [800, 1800]
+
+[[fixture]]
+name = "99_escapes_unknown_tags"
+file = "99_escapes_unknown_tags.ass"
+category = "dialogue"
+width = 1280
+height = 720
+timestamps_ms = [1000]
+
+[[fixture]]
+name = "100_heavy_layered_combo"
+file = "100_heavy_layered_combo.ass"
+category = "typesetting"
+width = 1280
+height = 720
+timestamps_ms = [800, 1800, 3200]

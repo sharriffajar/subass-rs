@@ -86,7 +86,14 @@ pub fn compute_frame_digest(
     cfg.margins.bottom.hash(&mut h);
     cfg.margins.left.hash(&mut h);
     cfg.margins.right.hash(&mut h);
+    cfg.default_family.hash(&mut h);
+    cfg.default_font.hash(&mut h);
+    cfg.selective_override_bits.hash(&mut h);
+    if let Some(st) = &cfg.selective_style_override {
+        hash_style(&mut h, st);
+    }
 
+    track.features.hash(&mut h);
     track.info.play_res_x.hash(&mut h);
     track.info.play_res_y.hash(&mut h);
     track.info.layout_res_x.hash(&mut h);
@@ -149,6 +156,9 @@ fn hash_style(h: &mut FxHasher64, st: &crate::parser::StyleData) {
     st.margin_l.hash(h);
     st.margin_r.hash(h);
     st.margin_v.hash(h);
+    st.blur.to_bits().hash(h);
+    st.justify.hash(h);
+    st.treat_fontname_as_pattern.hash(h);
 }
 
 /// Generic byte-accounted FIFO/LRU cache with explicit maximum byte budget.
@@ -246,6 +256,7 @@ pub struct OutlineKey {
     pub scale_x_q: i32,
     pub scale_y_q: i32,
     pub faux_flags: u8,
+    pub deco_flags: u8,
 }
 
 /// Key for rasterized 2D glyph masks cached inside `GlyphBitmapCache`.

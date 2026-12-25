@@ -10,6 +10,7 @@ publish.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
+encoding_rs.workspace = true
 read-fonts.workspace = true
 skrifa.workspace = true
 harfrust.workspace = true

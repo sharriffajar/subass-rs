@@ -80,6 +80,7 @@ pub fn render_with_libass(
     w: u32,
     h: u32,
     t_ms: i64,
+    codepage: Option<&str>,
 ) -> Result<Vec<RgbaLayer>, String> {
     ensure_system_libass()?;
     let conf_path = write_isolated_fonts_conf(fonts_dir)?;
@@ -90,6 +91,10 @@ pub fn render_with_libass(
     let path_c = CString::new(ass_path.to_string_lossy().as_bytes())
         .map_err(|_| "invalid ass_path".to_string())?;
     let family_c = CString::new("Liberation Sans").map_err(|_| "invalid family".to_string())?;
+    let codepage_c = match codepage {
+        Some(cp) => Some(CString::new(cp).map_err(|_| "invalid codepage".to_string())?),
+        None => None,
+    };
 
     let mut out = Vec::new();
     unsafe {
@@ -116,7 +121,14 @@ pub fn render_with_libass(
             1,
         );
 
-        let track = ass_read_file(lib, path_c.as_ptr() as *mut c_char, ptr::null_mut());
+        let track = ass_read_file(
+            lib,
+            path_c.as_ptr() as *mut c_char,
+            codepage_c
+                .as_ref()
+                .map(|c| c.as_ptr() as *mut c_char)
+                .unwrap_or(ptr::null_mut()),
+        );
         if track.is_null() {
             ass_renderer_done(renderer);
             ass_library_done(lib);

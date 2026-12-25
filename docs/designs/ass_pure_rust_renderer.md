@@ -1,7 +1,7 @@
 # Pure-Rust ASS Subtitle Renderer (v1.0 Architecture & Roadmap)
 
 *   **Author:** Project Author
-*   **Status:** Finalized (Post-Goldfish Review v3); post-`v0.1.0` #4 feature/corpus expansion applied (workspace version tetap `0.1.0`)
+*   **Status:** Finalized (Post-Goldfish Review v3); post-`v0.1.0` roadmap #4–#9 applied (100 fixture / 139 baris parity, fuzzing layout/raster/C ABI, profiling + optimasi blur; workspace version tetap `0.1.0`).
 *   **Date:** 2026-12-24
 
 --------------------------------------------------------------------------------
@@ -14,6 +14,8 @@ Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini mengguna
 
 > **Post-`v0.1.0` (#4) update:** versi workspace tetap `0.1.0`. Legacy `[V4 Styles]`, drawing `\p2..\p4`, karaoke `\ko`/`\kt`, `Collisions: Reverse` (kompatibel dengan perilaku libass 0.17.x), pemetaan lengkap metadata `YCbCr Matrix`, validasi path font macOS/Windows + scanner case-insensitive, dan perluasan corpus menjadi **22 fixture / 25 baris parity** sudah diimplementasikan dan diverifikasi.
 
+> **Post-`v0.1.0` (#5–#9) update:** versi workspace tetap `0.1.0`. #5 melengkapi perilaku C ABI (`ass_set_style_overrides`/`ass_process_force_style`, selective style override + default bits `1 << 1`, `ass_read_styles`, `ass_step_sub`, `ass_track_set_feature`, ekstraksi embedded font, default font/family). #6 menambahkan decoding codepage eksplisit berbasis `encoding_rs` (`parse_script_with_codepage`/`parse_styles_with_codepage`, fixture 23–24) serta perluasan alias/fallback font. #7 memperluas corpus deterministik (`scripts/gen_corpus.py`) menjadi **100 fixture / 139 baris parity** dan menyelaraskan parser/layout drawing dengan semantik libass 0.17.1. #8 menambahkan target `fuzz_render` (layout/raster terbatas) dan `fuzz_capi` (siklus hidup/konfigurasi/streaming/mutasi track C ABI) di samping `fuzz_parse`. #9 memprofilkan jalur cached (blur raster ~19%, fill/scan/sort tiny-skia ~50%, layout <2%) dan menerapkan fusi konversi u8→f32 pada pass horizontal pertama box blur dengan output identik. Verifikasi akhir: 139/139 baris parity lulus (dialogue min SSIM `0.9738`, bbox <= 1; typesetting min SSIM `0.9573`, bbox <= 2), seluruh benchmark cached median+p95 memenuhi target 1080p/4K, kampanye fuzz berbatas 180 s untuk `fuzz_render`/`fuzz_capi` dan 60 s untuk `fuzz_parse` selesai tanpa crash/OOM.
+
 ## The Problem
 
 1. **Ketergantungan Stack C dan Risiko Memori:** Implementasi produksi (`libass 0.17.x`) bergantung pada 4 library C (`FreeType`, `HarfBuzz`, `FriBidi`, `Fontconfig`/DirectWrite) untuk memproses input tidak tepercaya (file `.ass`, stream Matroska, dan font tertanam berformat UUencode). Cacat memori pada jalur parsing streaming pernah muncul di hulu, misalnya segfault akibat `ReadOrder` negatif di `ass_process_chunk` ([libass#937](https://github.com/libass/libass/issues/937)).
@@ -24,7 +26,7 @@ Untuk menjaga penyelesaian v1.0 dalam **12–16 minggu**, rancangan ini mengguna
 
 *   **G1 — Nol Dependensi Library Teks/Grafis C:** Artefak rilis `libass.so.9` (di-stage dari `libass_capi.so`) tidak menautkan maupun memanggil `dlopen` terhadap `libfreetype`, `libharfbuzz`, `libfribidi`, atau `libfontconfig`. Diverifikasi melalui `readelf -d`, `nm` (dinamis + statis termasuk prefiks `FT_`, `hb_`, `Fc`, `fribidi_`), dan probe C `dlopen` mandiri yang memeriksa `/proc/self/maps`.
 *   **G2 — Kompatibilitas ABI Subset `libass.so.9` untuk `mpv` & FFmpeg:** `ass-capi` mengekspos simbol dan layout `#[repr(C)]` ber-field publik (non-opaque) `ASS_Track`, `ASS_Style`, `ASS_Event`, dan `ASS_Image` sesuai header hulu `libass/ass_types.h`, termasuk stream Matroska (`ass_process_codec_private`, `ass_process_chunk`), diverifikasi terhadap daftar impor simbol aktual (`nm -D -u`) binary `mpv`/`ffmpeg` target pada Linux `x86_64`.
-*   **G3 — Paritas Visual Terukur pada Suite 22 Fixture Deterministik (25 baris parity):** Terhadap `libass` C versi yang dipatok di CI (eksklusif lewat `ass-diff-test` dengan font berlisensi terbuka di `fixtures/fonts/` dan fallback OS dimatikan):
+*   **G3 — Paritas Visual Terukur pada Suite 100 Fixture Deterministik (139 baris parity):** Terhadap `libass` C versi yang dipatok di CI (eksklusif lewat `ass-diff-test` dengan font berlisensi terbuka di `fixtures/fonts/` dan fallback OS dimatikan):
     *   Fixture kategori `dialogue` (Latin, CJK, BiDi Arab berbasis OpenType, `\pos`, `\an`, `\bord`, `\shad`, `WrapStyle 0..3`): `bbox_delta_px <= 2` dan `SSIM_RGB >= 0.96`.
     *   Fixture kategori `typesetting` (`\p1`, 3D `\frx`/`\fry`/`\frz`/`\org`, `\t`, `\move`, `\fad`/`\fade`, `\blur`/`\be`, `\clip`/`\iclip`, `\k`/`\kf`, `Collisions: Normal`): `SSIM_RGB >= 0.95`.
 *   **G4 — Memory Safety & Ketahanan Input:** Crate `ass-core` memasang `#![forbid(unsafe_code)]`; seluruh blok `unsafe` terbatas pada `ass-capi`. Untuk input tidak valid atau melampaui batas eksplisit pada bagian Non-Functional Requirements (`ReadOrder` negatif/`>= 1_000_000_000`, UUencode rusak, `\blur > 32.0`, `\p1 > 16_384` perintah, `\fs > 4096.0`), engine tidak mengalami panic melewati batas ABI, UB, maupun alokasi tanpa batas.
@@ -41,9 +43,9 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 *   Transformasi warna berbasis `YCbCr Matrix` di dalam renderer — `libass` sendiri mengeluarkan `ASS_Image.color` RGB dan mengekspos matriks sebagai metadata; `subass-rs` memparse seluruh nilai `YCbCr Matrix` (Default/Unknown/None/TV-PC 601/709/240M/FCC) ke `ASS_Track.YCbCrMatrix` tanpa mengubah warna RGB.
 *   *Boolean path union* analitik untuk kontur stroke.
 *   Paritas piksel identik *faux bold* / *faux italic* terhadap FreeType.
-*   Corpus 100+ sampel, HTML heatmap interaktif, dan kampanye fuzzing 10 juta iterasi sebagai syarat rilis.
+*   HTML heatmap interaktif dan kampanye fuzzing 10 juta iterasi sebagai syarat rilis (corpus 100+ fixture dan kampanye fuzz berbatas sudah dijalankan pasca-`v0.1.0`).
 *   Publikasi ke crates.io (`publish = false` sampai nama publik dipilih).
-*   Encoding non-UTF-8 (UTF-16LE/BE, Shift-JIS, Windows-1252) — input dikonversi *lossy* ke UTF-8 (`U+FFFD`); argumen `codepage` selain UTF-8 dicatat sebagai peringatan.
+*   Encoding non-UTF-8 tanpa argumen `codepage` eksplisit — input dikonversi *lossy* ke UTF-8 (`U+FFFD`); pasca-rilis #6, codepage eksplisit (mis. Shift-JIS, Windows-1252) didekode via `encoding_rs` (`parse_script_with_codepage`/`parse_styles_with_codepage`).
 *   Dukungan *Graphite*, *WebAssembly shaper*, font warna `COLR`/bitmap emoji.
 *   *Arabic fallback lookup synthesis* untuk font Arab tanpa tabel OpenType `GSUB` (keterbatasan hulu [harfbuzz/harfrust](https://github.com/harfbuzz/harfrust)).
 *   Validasi end-to-end pada mesin fisik macOS/Windows (logika daftar direktori font dan scanner ekstensi/nama case-insensitive diuji unit lintas platform di CI Linux).
@@ -64,7 +66,7 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 
 ### CUJ 3: Pengujian Regresi Visual Otomatis (`ass-diff-test`)
 
-*   **Given**: Lingkungan Linux dengan `libass` C referensi terpasang (dev-only) dan 19 fixture deterministik di `fixtures/` beserta font terbuka di `fixtures/fonts/`.
+*   **Given**: Lingkungan Linux dengan `libass` C referensi terpasang (dev-only) dan 100 fixture deterministik di `fixtures/` beserta font terbuka di `fixtures/fonts/`.
 *   **When**: Pengembang menjalankan `cargo run -p ass-diff-test --release -- --fixtures fixtures/ --out target/diff/`.
 *   **Then**: Harness mengomposit kedua output ke latar `#808080`, menghitung `SSIM_RGB` pada *padded union bounding box* dan `bbox_delta_px`, menulis `report.json` beserta PNG `ref | rust | diff` khusus fixture yang gagal, dan keluar dengan kode non-zero bila ada fixture di bawah ambang G3.
 
@@ -244,7 +246,7 @@ Seluruh pin versi kandidat, feature flags, serta mitigasi supply-chain (insiden 
 *   Boolean-union stroker hanya bila perluasan corpus berikutnya menemukan deviasi bermakna di atas coverage-buffer compositing (Q2 saat ini tervalidasi baik).
 *   SIMD manual atau paralelisasi `rayon` opsional bila profiling 4K 60fps memerlukannya.
 *   Ekspor tekstur GPU `wgpu` opsional untuk player native Rust.
-*   Perluasan corpus ke 100+ skrip typesetting anime (saat ini 22 fixture / 25 baris parity), fuzzing jangka panjang, dan optimasi/profiling lanjutan.
+*   Perluasan corpus ke 100+ skrip typesetting anime sudah dilakukan pasca-`v0.1.0` (100 fixture / 139 baris parity, 139/139 lulus); fuzzing jangka panjang/berkelanjutan dan optimasi lanjutan (mis. SIMD manual atau paralelisasi) tetap opsional.
 *   Transformasi/ekspor warna `YCbCr Matrix` di sisi konsumen bila diperlukan (metadata ABI sudah lengkap, mengikuti model RGB `libass`).
 
 --------------------------------------------------------------------------------
@@ -377,7 +379,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
         *   *Track & Streaming:* `ass_new_track` (`null_mut()`), `ass_free_track` (`()`), `ass_alloc_style` (`-1`), `ass_alloc_event` (`-1`), `ass_free_style` (`()`), `ass_free_event` (`()`), `ass_process_codec_private` (`()`), `ass_process_data` (`()`), `ass_process_chunk` (memotong via `std::slice::from_raw_parts` memakai `size`, bukan `CStr`), `ass_flush_events` (`()`), `ass_set_check_readorder` (`()`), `ass_read_memory` (`null_mut()`), `ass_read_file` (`null_mut()`, menolak file `> 256 MiB`).
         *   *Tambahan hasil audit `docs/abi_symbols_lock.txt` Fase 0:* simbol seperti `ass_set_selective_style_override`, `ass_set_selective_style_override_enabled`, `ass_track_set_feature`, `ass_process_force_style`, `ass_step_sub`, dan `ass_read_styles` hanya ditambahkan sebagai implementasi/no-op aman bila muncul di `nm -D -u` binary target.
 
-#### 9. `crates/ass-diff-test/{Cargo.toml, build.rs, src/main.rs, src/ref_libass.rs, src/metrics.rs, src/bench.rs}`, `crates/ass-diff-test/tests/{abi_layout.rs, dlopen_probe.c}`, `fixtures/manifest.toml`, 22 fixture `.ass`, dan font terbuka (Create)
+#### 9. `crates/ass-diff-test/{Cargo.toml, build.rs, src/main.rs, src/ref_libass.rs, src/metrics.rs, src/bench.rs}`, `crates/ass-diff-test/tests/{abi_layout.rs, dlopen_probe.c}`, `fixtures/manifest.toml`, 100 fixture `.ass` (fixture 01–24 awal + 25–100 hasil generator), dan font terbuka (Create)
 
 *   **Type / Scope**: Crate dev-only (satu-satunya tempat `libass-dev`, `bindgen`, dan `dlopen_probe.c` hidup).
 *   **Proposed Changes**:
@@ -393,10 +395,10 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
         *   Font terbuka (`fixtures/fonts/`): `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`, `NotoSans-Italic.ttf`, `NotoSansCJKjp-Regular.otf`, `NotoSansArabic-Regular.ttf`, `LiberationSans-Regular.ttf`, beserta `OFL.txt`/`LICENSE`.
         *   Skrip pembuat media smoke test `fixtures/sample.mkv` (trek ASS + attachment font) & `fixtures/sample.mp4` (3s `1920×1080` testsrc via `ffmpeg -f lavfi`).
 
-#### 10. `crates/ass-core/fuzz/Cargo.toml` dan `crates/ass-core/fuzz/fuzz_targets/fuzz_parse.rs` (Create)
+#### 10. `crates/ass-core/fuzz/Cargo.toml`, `fuzz_targets/{fuzz_parse,fuzz_render,fuzz_capi}.rs` (Create)
 
-*   **Type / Scope**: Workspace fuzz terpisah (`[workspace]`, `[package.metadata] cargo-fuzz = true`, dependensi `libfuzzer-sys`, `ass-core`).
-*   **Proposed Changes**: Menggunakan byte pertama sebagai selector cabang (`parse_script`, `parse_codec_private`, `parse_chunk` dengan `ReadOrder` acak, `parse_text_runs`, `decode_ass_font`).
+*   **Type / Scope**: Workspace fuzz terpisah (`[workspace]`, `[package.metadata] cargo-fuzz = true`, dependensi `libfuzzer-sys`, `ass-core`, `ass-capi`).
+*   **Proposed Changes**: `fuzz_parse` memakai byte pertama sebagai selector cabang (`parse_script`, `parse_codec_private`, `parse_chunk` dengan `ReadOrder` acak, `parse_text_runs`, `decode_ass_font`). `fuzz_render` menjalankan layout/raster berbatas dengan font fixture dan konfigurasi frame/storage/PAR/PAR ratio/cache/margin acak. `fuzz_capi` menjalankan siklus hidup library/renderer, setters, `ass_read_memory`/`ass_process_chunk`, mutasi field publik track/style/event, rendering, dan jalur null/edge.
 
 ### Verification Plan
 
@@ -413,6 +415,7 @@ Seluruh path relatif terhadap root repository baru (`ass-engine/`). Seluruh kont
     *   `cargo test -p ass-diff-test --test abi_layout`
     *   `gcc crates/ass-diff-test/tests/dlopen_probe.c -ldl -o target/dlopen_probe && ./target/dlopen_probe`
     *   `cargo +nightly fuzz run --fuzz-dir crates/ass-core/fuzz fuzz_parse -- -max_total_time=300 -rss_limit_mb=512` (Fase 1 & Fase 3; 0 crash/OOM diamati dalam 300 detik).
+    *   `cargo +nightly fuzz run --fuzz-dir crates/ass-core/fuzz fuzz_render -- -max_total_time=180 -rss_limit_mb=512` dan `... fuzz_capi -- -max_total_time=180 -rss_limit_mb=512` (pasca-rilis #8; 5.095 dan 3.761 eksekusi, 0 crash/OOM).
 *   **Parity, Benchmark & E2E Smoke Tests:**
     *   `cargo run -p ass-diff-test --release -- --fixtures fixtures/ --out target/diff/` (exit 0; seluruh `dialogue` `bbox_delta_px <= 2` & `SSIM_RGB >= 0.96`; seluruh `typesetting` `SSIM_RGB >= 0.95`).
     *   `cargo run -p ass-diff-test --release -- --bench` (memenuhi G6 termasuk median+p95: dialog statis & dinamis `<= 2 ms/frame`, heavy typesetting `<= 10 ms/frame`, static `< 0.1 ms/frame`; target 4K `<= 4 ms` / `<= 40 ms`).

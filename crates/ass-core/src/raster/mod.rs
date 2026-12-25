@@ -20,8 +20,9 @@ use std::collections::BTreeMap;
 use kurbo::{BezPath, PathEl};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
+use read_fonts::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Rect, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Stroke, Transform};
 
 use crate::cache::{GlyphBitmapCache, GlyphBitmapKey, GlyphMask, OutlineCache};
 use crate::fonts::Library;
@@ -31,8 +32,8 @@ use crate::{ImageKind, RenderConfig, RenderedImage};
 
 use blur::{apply_be, apply_blur};
 use clip::apply_clip;
-use drawing::parse_drawing_commands;
-use transform3d::{apply_transform, TransformSpec};
+
+use transform3d::{apply_glyph_transform, GlyphTransformSpec};
 
 const MAX_LAYER_PIXELS: usize = 64 * 1024 * 1024;
 
@@ -274,6 +275,7 @@ fn load_glyph_outline(
     mut outline_cache: Option<&mut OutlineCache>,
 ) -> Option<BezPath> {
     let faux_flags = (u8::from(g.faux_bold)) | (u8::from(g.faux_italic) << 1);
+    let deco_flags = u8::from(g.underline) | (u8::from(g.strike_out) << 1);
     let okey = crate::cache::OutlineKey {
         font_generation: lib.font_generation,
         font_id: g.font_id,
@@ -282,6 +284,7 @@ fn load_glyph_outline(
         scale_x_q: (g.scale_x * 64.0).round() as i32,
         scale_y_q: (g.scale_y * 64.0).round() as i32,
         faux_flags,
+        deco_flags,
     };
     if let Some(cached) = outline_cache.as_deref_mut().and_then(|c| c.get(&okey)) {
         return Some(cached.clone());
@@ -294,8 +297,40 @@ fn load_glyph_outline(
         let mut pen = KurboPen(BezPath::new());
         let settings = DrawSettings::unhinted(Size::new(g.size_px), LocationRef::default());
         if outline.draw(settings, &mut pen).is_ok() {
-            // skrifa emits Y-up; flip Y-down first, then apply faux italic skew (-0.21) at y=0.
-            let mut xf = kurbo::Affine::new([
+            let mut raw = pen.0;
+            // libass 0.17.1 applies FreeType oblique before embolden and before
+            // the renderer's scale transform. FT_GlyphSlot_Oblique uses 12 deg.
+            if g.faux_italic {
+                let shear = 12.0_f64.to_radians().tan();
+                raw.apply_affine(kurbo::Affine::skew(shear, 0.0));
+            }
+            // libass uses FreeType's synthetic emboldening with strength
+            // `floor(em_size_px) / 64` pixels per half-side: FreeType expands
+            // the outline by that amount and translates it right/up by the
+            // same amount, so left/bottom bounds stay fixed.
+            if g.faux_bold && !raw.elements().is_empty() {
+                let em26 = (g.size_px as f64 * 64.0).round() as i64;
+                let str_units = em26 / 64;
+                let half = (str_units / 2) as f64 / 64.0;
+                if half > 0.0
+                    && let Some(sk) = kurbo_to_tiny_skia(&raw)
+                {
+                    let stroke = Stroke {
+                        width: (half * 2.0) as f32,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    if let Some(expanded) = sk.stroke(&stroke, 1.0) {
+                        let mut exp = BezPath::new();
+                        append_tiny_skia_to_kurbo(&expanded, &mut exp);
+                        exp.apply_affine(kurbo::Affine::translate((half, half)));
+                        raw.extend(exp);
+                    }
+                }
+            }
+            // skrifa emits Y-up; flip Y-down and apply glyph scale.
+            let xf = kurbo::Affine::new([
                 g.scale_x as f64,
                 0.0,
                 0.0,
@@ -303,26 +338,39 @@ fn load_glyph_outline(
                 0.0,
                 0.0,
             ]);
-            if g.faux_italic {
-                xf = kurbo::Affine::skew(-0.21, 0.0) * xf;
-            }
-            let mut p = pen.0;
-            p.apply_affine(xf);
-            local.extend(p);
+            raw.apply_affine(xf);
+            local.extend(raw);
         }
     }
-    if g.faux_bold
-        && !local.elements().is_empty()
-        && let Some(sk) = kurbo_to_tiny_skia(&local)
-    {
-        let stroke = Stroke {
-            width: (g.size_px * 0.05).max(0.5),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        if let Some(expanded) = sk.stroke(&stroke, 1.0) {
-            append_tiny_skia_to_kurbo(&expanded, &mut local);
+    // Append underline/strikeout rectangles in glyph-local outline coordinates,
+    // matching libass `ass_get_glyph_outline` (which uses `post`/OS/2 metrics and
+    // transforms the combined outline with the glyph).
+    let adv_px = g.glyph_adv_px as f64;
+    if (g.underline || g.strike_out) && adv_px != 0.0 && adv_px.is_finite() {
+        let upem = font.head().map(|h| h.units_per_em() as f64).unwrap_or(1000.0);
+        let unit_px = g.size_px as f64 / upem.max(1.0);
+        let scale_y = g.scale_y as f64;
+        if g.underline
+            && let Ok(post) = font.post()
+        {
+            let pos = post.underline_position().to_i16() as f64;
+            let thick = post.underline_thickness().to_i16() as f64;
+            if pos <= 0.0 && thick > 0.0 {
+                let center = -(pos * unit_px * scale_y);
+                let size = thick * unit_px * scale_y;
+                append_rect_signed(&mut local, 0.0, center - size * 0.5, adv_px, size);
+            }
+        }
+        if g.strike_out
+            && let Ok(os2) = font.os2()
+        {
+            let pos = os2.y_strikeout_position() as f64;
+            let thick = os2.y_strikeout_size() as f64;
+            if pos >= 0.0 && thick > 0.0 {
+                let center = -(pos * unit_px * scale_y);
+                let size = thick * unit_px * scale_y;
+                append_rect_signed(&mut local, 0.0, center - size * 0.5, adv_px, size);
+            }
         }
     }
     if let Some(cache) = outline_cache {
@@ -1083,47 +1131,30 @@ fn rasterize_event(
     };
 
     for g in &ev.glyphs {
-        let Some(mut g_path) =
+        let Some(g_path) =
             load_glyph_outline(lib, embedded, g, outline_cache.as_deref_mut())
         else {
             continue;
         };
-        g_path.apply_affine(kurbo::Affine::translate((g.x_px as f64, g.y_px as f64)));
-
-        let thick = (g.size_px * 0.05).max(1.0);
-        if g.underline && g.adv_px > 0.0 {
-            let y = g.y_px + g.desc_px * 0.25;
-            append_rect(&mut g_path, g.x_px, y, g.adv_px, thick);
-        }
-        if g.strike_out && g.adv_px > 0.0 {
-            let y = g.y_px - g.asc_px * 0.3;
-            append_rect(&mut g_path, g.x_px, y, g.adv_px, thick);
-        }
-
         if g_path.elements().is_empty() {
             continue;
         }
-        if g.fax.abs() >= 1e-6 || g.fay.abs() >= 1e-6 {
-            let py = (g.y_px - g.asc_px) as f64;
-            let px = ev.org_x as f64;
-            let shear = kurbo::Affine::translate((px, py))
-                * kurbo::Affine::new([1.0, g.fay, g.fax, 1.0, 0.0, 0.0])
-                * kurbo::Affine::translate((-px, -py));
-            g_path.apply_affine(shear);
-        }
-        let xf_spec = TransformSpec {
+        let xf_spec = GlyphTransformSpec {
             frx_deg: g.frx,
             fry_deg: g.fry,
             frz_deg: g.frz,
-            fax: 0.0,
-            fay: 0.0,
-            org_x: ev.org_x as f64,
-            org_y: ev.org_y as f64,
+            fax: g.fax,
+            fay: g.fay,
+            asc_px: g.asc_px as f64,
+            anchor_x: g.x_px as f64,
+            anchor_y: g.y_px as f64,
+            center_x: ev.org_x as f64,
+            center_y: ev.org_y as f64,
             z_cam: ev.z_cam,
             near_plane: ev.near_plane,
             est_scale: ev.est_scale,
         };
-        let transformed = apply_transform(&g_path, &xf_spec);
+        let transformed = apply_glyph_transform(&g_path, &xf_spec);
         if transformed.elements().is_empty() {
             continue;
         }
@@ -1150,29 +1181,31 @@ fn rasterize_event(
     }
 
     for d in &ev.drawings {
-        let bez = parse_drawing_commands(
-            &d.commands,
+        let bez = d.outline.to_bez_path(
             d.scale_x as f64,
             d.scale_y as f64,
-            d.x_px as f64,
-            d.y_px as f64,
+            0.0,
+            d.y_offset_px as f64,
         );
         if bez.elements().is_empty() {
             continue;
         }
-        let xf_spec = TransformSpec {
+        let xf_spec = GlyphTransformSpec {
             frx_deg: d.frx,
             fry_deg: d.fry,
             frz_deg: d.frz,
             fax: d.fax,
             fay: d.fay,
-            org_x: ev.org_x as f64,
-            org_y: ev.org_y as f64,
+            asc_px: d.asc_px as f64,
+            anchor_x: d.x_px as f64,
+            anchor_y: d.y_px as f64,
+            center_x: ev.org_x as f64,
+            center_y: ev.org_y as f64,
             z_cam: ev.z_cam,
             near_plane: ev.near_plane,
             est_scale: ev.est_scale,
         };
-        let transformed = apply_transform(&bez, &xf_spec);
+        let transformed = apply_glyph_transform(&bez, &xf_spec);
         if transformed.elements().is_empty() {
             continue;
         }
@@ -1418,14 +1451,18 @@ fn rasterize_event(
     }
 }
 
-fn append_rect(bez: &mut BezPath, x: f32, y: f32, w: f32, h: f32) {
-    if let Some(_r) = Rect::from_xywh(x, y, w, h) {
-        bez.move_to((x as f64, y as f64));
-        bez.line_to(((x + w) as f64, y as f64));
-        bez.line_to(((x + w) as f64, (y + h) as f64));
-        bez.line_to((x as f64, (y + h) as f64));
-        bez.close_path();
+fn append_rect_signed(bez: &mut BezPath, x: f64, y: f64, w: f64, h: f64) {
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return;
     }
+    if w == 0.0 || h == 0.0 {
+        return;
+    }
+    bez.move_to((x, y));
+    bez.line_to((x + w, y));
+    bez.line_to((x + w, y + h));
+    bez.line_to((x, y + h));
+    bez.close_path();
 }
 
 fn append_tiny_skia_to_kurbo(path: &tiny_skia::Path, out: &mut BezPath) {

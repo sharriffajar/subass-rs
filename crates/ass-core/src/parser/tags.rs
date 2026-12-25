@@ -31,6 +31,7 @@ pub enum OverrideTag {
     // Sequential last-wins (reset by \r)
     FontName(String),
     FontSize(f64),
+    FontSizeRel(f64),
     ScaleX(f64),
     ScaleY(f64),
     Spacing(f64),
@@ -457,7 +458,13 @@ fn parse_one_tag(s: &str, depth: u8) -> (Option<OverrideTag>, &str) {
             .ok()
             .filter(|v| (1..=11).contains(v))
             .map(|v| OverrideTag::Alignment(legacy_a_to_an(v))),
-        "fs" => parse_f64(raw_arg).map(|v| OverrideTag::FontSize(v.clamp(0.0, 4096.0))),
+        "fs" => parse_f64(raw_arg).map(|v| {
+            if raw_arg.starts_with('+') || raw_arg.starts_with('-') {
+                OverrideTag::FontSizeRel(v)
+            } else {
+                OverrideTag::FontSize(v.clamp(0.0, 4096.0))
+            }
+        }),
         "fscx" => parse_f64(raw_arg).map(|v| OverrideTag::ScaleX(v.clamp(0.0, 2000.0))),
         "fscy" => parse_f64(raw_arg).map(|v| OverrideTag::ScaleY(v.clamp(0.0, 2000.0))),
         "fsp" => parse_f64(raw_arg).map(OverrideTag::Spacing),

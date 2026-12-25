@@ -4,43 +4,94 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
-Post-`0.1.0` (#4) feature and corpus expansion. The workspace version remains `0.1.0`.
-
-### Fixed
-
-- Legacy `[V4 Styles]` parsing now matches libass/VSFilter behavior: `BackColour`
-  is used for both outline and shadow (`TertiaryColour` ignored), `AlphaLevel`
-  sets front alpha while `BackColour` alpha is forced to `0x80`, and legacy style
-  alignment quirks (`4 -> middle-right`, `8 -> bottom-right`) are applied.
-- Legacy `\a` override alignment now matches libass quirks (`\a4`/`\a8` act as
-  `\a5`; out-of-range values are ignored instead of forcing alignment 2).
+Post-`0.1.0` roadmap items #4–#9. The workspace version remains `0.1.0`; no
+version bump, tag, or release is included in this change set.
 
 ### Added
 
-- Complete `YCbCr Matrix` metadata parsing and `ASS_Track.YCbCrMatrix` ABI mapping
-  (`Default`, `Unknown`, `None`, TV/PC 601/709, SMPTE 240M, FCC), with parser and
-  C API round-trip tests.
-- Cross-platform system font directory builder with unit tests for Linux, macOS,
-  and Windows paths (`%WINDIR%\Fonts` fallback included), plus a scanner test for
-  mixed-case font extensions and names.
-- Parity fixtures `20_v4_styles_legacy.ass`, `21_v11_semi_border_alpha.ass`, and
-  `22_v11_legacy_a_alignment.ass`; fixture `17_v11_p2_ko_kt.ass` now also covers
-  `\p3` drawing mode and a second karaoke timestamp. Corpus is now 22 fixtures /
-  25 parity rows.
+- **#5 C ABI behavior completion:** `ass_set_style_overrides` and
+  `ass_process_force_style`; selective style overrides via
+  `ass_set_selective_style_override[_enabled]` (default renderer override bits
+  `1 << 1` as in libass 0.17.x); `ass_read_styles`; `ass_step_sub`;
+  `ass_track_set_feature`; embedded-font extraction through
+  `ass_set_extract_fonts`; default font/family and memory-font lifecycle
+  handling in `ass_set_fonts` / `ass_add_font` / `ass_clear_fonts`.
+- **#6 Encoding/codepage and font resolution:** `encoding_rs`-backed explicit
+  codepage decoding through `parse_script_with_codepage`,
+  `parse_styles_with_codepage`, and the C ABI codepage arguments, plus expanded
+  static font aliases and fallback/default-family resolution. New fixtures
+  `23_codepage_shift_jis.ass` and `24_codepage_windows1252.ass`.
+- **#7 Corpus expansion:** fixtures `25`–`100` and deterministic generator
+  `scripts/gen_corpus.py`, covering alignment, colors/alpha, anisotropic
+  borders, scaling, rotation, underline/strikeout, reset semantics, wrapping,
+  BiDi, drawings, animation/tweening, clipping, karaoke, collisions, fallback,
+  farend/encodings, and layered typesetting. Corpus is now **100 fixtures /
+  139 parity rows**.
+- **#8 Fuzzing:** `fuzz_render` (bounded layout/raster using the bundled
+  fixture font) and `fuzz_capi` (C ABI lifecycle, configuration, streaming
+  chunks, track mutation, rendering, and null/edge paths) added alongside
+  `fuzz_parse` in `crates/ass-core/fuzz`.
+- **#9 Profiling/optimization:** `perf` profiling of cached typesetting showed
+  raster work dominating (blur ~19%, tiny-skia path fill/scan/sort ~50%,
+  layout <2%). The box-blur first horizontal pass now fuses u8→f32 conversion
+  with matching output; `--bench` and `--bench --no-cache` baselines are
+  recorded below.
+- Complete `YCbCr Matrix` metadata parsing and `ASS_Track.YCbCrMatrix` ABI
+  mapping (`Default`, `Unknown`, `None`, TV/PC 601/709, SMPTE 240M, FCC), with
+  parser and C API round-trip tests.
+- Cross-platform system font directory builder with unit tests for Linux,
+  macOS, and Windows paths (`%WINDIR%\Fonts` fallback included), plus a scanner
+  test for mixed-case font extensions and names.
+- Legacy `[V4 Styles]` parsing now matches libass/VSFilter behavior:
+  `BackColour` is used for both outline and shadow (`TertiaryColour` ignored),
+  `AlphaLevel` sets front alpha while `BackColour` alpha is forced to `0x80`,
+  and legacy style alignment quirks (`4 -> middle-right`, `8 -> bottom-right`)
+  are applied.
+- Legacy `\a` override alignment now matches libass quirks (`\a4`/`\a8` act as
+  `\a5`; out-of-range values are ignored instead of forcing alignment 2).
+- Parity fixtures `20_v4_styles_legacy.ass`, `21_v11_semi_border_alpha.ass`,
+  and `22_v11_legacy_a_alignment.ass`; fixture `17_v11_p2_ko_kt.ass` now also
+  covers `\p3` drawing mode and a second karaoke timestamp.
+
+### Changed
+
+- Drawing parsing/layout now follows libass 0.17.1 tokenizer and 26.6 outline
+  semantics, including B-spline (`s`/`c`) advance behavior, implicit close,
+  `\pbo`, baseline metrics, clipping, affine/3D transform pivots, and faux
+  bold/italic handling. Drawing fixtures `75`–`78` now pass parity.
 - Q2 semi-transparent border evaluation: fixture `21` measures `SSIM_RGB 0.9914`
   and `bbox_delta_px 0`, so the coverage compositing path is kept and a
   boolean-union stroker is deferred.
 
 ### Verification
 
-- Parity: 25/25 rows pass; dialogue `SSIM_RGB >= 0.9833`, `bbox_delta_px <= 2`;
-  typesetting `SSIM_RGB >= 0.9795`, `bbox_delta_px <= 1`.
-- Tests: `ass-core` 35 tests, `ass-capi` 3 tests, `abi_layout` 1 test; clippy
-  `-D warnings` clean; `cargo audit` and `cargo deny check` pass.
-- Cached benchmarks pass median and p95 targets at 1080p/4K; `--no-cache` remains
-  labelled `BASE`.
-- Long fuzz run: 2,118,284 executions in 181 s, zero crashes/OOM; `dlopen_probe`,
-  `mpv`, and `ffmpeg` smoke tests pass with `libass.so.9`.
+- **Parity:** 139/139 rows pass across 100 fixtures. Dialogue: minimum
+  `SSIM_RGB 0.9738`, maximum `bbox_delta_px 1`. Typesetting: minimum
+  `SSIM_RGB 0.9573`, maximum `bbox_delta_px 2`.
+- **Tests:** `ass-core` 40 tests, `ass-capi` 6 tests, `abi_layout` 1 test; all
+  pass. Clippy `-D warnings` is clean for the workspace excluding
+  `ass-diff-test` and for `ass-diff-test --all-targets`.
+- **Fuzzing:** bounded ASan campaigns with `-rss_limit_mb=512 -timeout=10`:
+  `fuzz_render` 5,095 executions in 181 s (peak RSS 467 MiB), `fuzz_capi` 3,761
+  executions in 181 s (peak RSS 456 MiB), and `fuzz_parse` 22,911 executions in
+  61 s — zero crashes/OOM.
+- **Benchmarks (cached, single-thread release):**
+  - 1080p dialogue static `0.001 ms` / p95 `0.001 ms` (`unchanged=100/100`);
+    dynamic dialogue median `0.560 ms` / p95 `1.133 ms`.
+  - 1080p heavy typesetting median `3.181 ms` / p95 `4.673 ms`; static
+    `0.001 ms` / p95 `0.001 ms`.
+  - 4K dynamic dialogue median `1.705 ms` / p95 `2.877 ms`; 4K heavy
+    typesetting median `7.512 ms` / p95 `9.553 ms`.
+  - All cached median and p95 targets pass.
+- **Uncached (`--no-cache`, BASE):** 1080p dialogue `3.295 / 3.788 ms`,
+  dynamic dialogue `8.350 / 12.728 ms`, heavy typesetting `7.777 / 11.145 ms`,
+  static `3.374 / 5.252 ms`; 4K dialogue `5.369 / 7.533 ms`, dynamic dialogue
+  `13.931 / 15.608 ms`, heavy typesetting `19.556 / 26.383 ms`
+  (median / p95).
+- **ABI/pure-Rust/supply-chain:** `cargo audit` and `cargo deny check` pass;
+  `readelf`/`nm` show no FreeType/HarfBuzz/FriBidi/Fontconfig links or symbols
+  and `SONAME libass.so.9`; `dlopen_probe`, `mpv`, and `ffmpeg` smoke tests pass
+  with `target/release/libass.so.9`.
 
 ## [0.1.0] - 2026-12-24
 

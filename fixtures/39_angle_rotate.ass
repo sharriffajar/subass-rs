@@ -1,0 +1,18 @@
+[Script Info]
+Title: Style angle and frz rotations
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,44,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,180)\frz12}Rotate +12
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,180)\frz-18}Rotate -18
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,370)\fr-32}Legacy fr -32
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,370)\frz38}Rotate +38
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,550)\fax0.25}Shear x 0.25

@@ -1,0 +1,15 @@
+[Script Info]
+Title: Wrapped lines with style runs
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,260,260,50,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\fnDejaVu Sans\fs40}Mixed font long line that should wrap automatically with style runs {\b1}bold segment continues across{\b0} wrap boundary and {\c&H00FF80&\fsp2}spaced green tail
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\an8}A top aligned long line with {\fs52}bigger text inside{\fs36} then normal again and {\i1}italic words{\i0} to wrap across lines

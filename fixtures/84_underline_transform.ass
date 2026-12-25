@@ -1,0 +1,17 @@
+[Script Info]
+Title: Underline and strike with transforms
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,46,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,190)\u1\frz15}Underlined rotated
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,190)\s1\frz-12}Strikethrough rotated
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,410)\u1\s1\fax0.25\fscx120}Both sheared
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,410)\u1\i1\fscx80\fscy130}Italic underlined tall

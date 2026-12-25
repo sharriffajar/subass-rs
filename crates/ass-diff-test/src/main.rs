@@ -27,6 +27,8 @@ struct FixtureEntry {
     width: u32,
     height: u32,
     timestamps_ms: Vec<i64>,
+    #[serde(default)]
+    codepage: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,18 +143,36 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let track = parser::parse_script(&bytes);
+        let track = match fx.codepage.as_deref() {
+            Some(cp) => match parser::parse_script_with_codepage(&bytes, Some(cp)) {
+                Some(t) => t,
+                None => {
+                    eprintln!(
+                        "failed to decode {} with codepage {}",
+                        fx.name, cp
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => parser::parse_script(&bytes),
+        };
         let mut renderer = Renderer::new(RenderConfig {
             frame_w: fx.width,
             frame_h: fx.height,
             storage_w: fx.width,
             storage_h: fx.height,
+            default_family: Some("Liberation Sans".into()),
             ..Default::default()
         });
 
         for &t_ms in &fx.timestamps_ms {
             let ref_layers = match ref_libass::render_with_libass(
-                &ass_path, &fonts_dir, fx.width, fx.height, t_ms,
+                &ass_path,
+                &fonts_dir,
+                fx.width,
+                fx.height,
+                t_ms,
+                fx.codepage.as_deref(),
             ) {
                 Ok(l) => l,
                 Err(e) => {

@@ -14,6 +14,8 @@ pub struct LogicalGlyph {
     pub font_id: crate::fonts::FontId,
     pub glyph_id: u16,
     pub adv_26_6: i32,
+    /// Unspaced glyph advance in 26.6 px (used for underline/strikeout width).
+    pub glyph_adv_26_6: i32,
     pub x_off_26_6: i32,
     pub y_off_px: f32,
     pub em_size_px: f32,
@@ -34,17 +36,34 @@ pub struct LogicalGlyph {
     pub karaoke_is_outline: bool,
 }
 
-/// Mark break opportunities on `glyphs` using spaces/tabs and ICU4X `LineBreak` classes.
+/// Mark break opportunities on `glyphs` using libass defaults (ASCII spaces only).
+///
+/// Kept for existing callers/tests; behavior equals UAX #14 / CJK breaks enabled.
 pub fn annotate_break_opportunities(glyphs: &mut [LogicalGlyph]) {
-    let lb_map = CodePointMapData::<LineBreak>::new();
+    annotate_break_opportunities_ext(glyphs, true);
+}
+
+/// Mark break opportunities with explicit `ASS_FEATURE_WRAP_UNICODE` toggle.
+///
+/// libass only treats `' '` as breakable unless `ASS_FEATURE_WRAP_UNICODE` is enabled,
+/// in which case libunibreak's UAX #14 line-breaking opportunities are used.
+pub fn annotate_break_opportunities_ext(glyphs: &mut [LogicalGlyph], unicode_wrap: bool) {
+    let lb_map = if unicode_wrap {
+        Some(CodePointMapData::<LineBreak>::new())
+    } else {
+        None
+    };
     let len = glyphs.len();
     for i in 0..len {
         let ch = glyphs[i].ch;
-        let next_ch = glyphs.get(i + 1).map(|g| g.ch);
+        // libass `ass_get_next_char` maps literal tabs to ASCII spaces.
         let mut can_break = matches!(ch, ' ' | '\t');
-        if !can_break && let Some(nch) = next_ch {
-            let lb = lb_map.get(ch);
-            let nlb = lb_map.get(nch);
+        if !can_break
+            && let Some(map) = lb_map.as_ref()
+            && let Some(nch) = glyphs.get(i + 1).map(|g| g.ch)
+        {
+            let lb = map.get(ch);
+            let nlb = map.get(nch);
             let is_cjk_pair = matches!(lb, LineBreak::Ideographic)
                 || matches!(nlb, LineBreak::Ideographic);
             if is_cjk_pair && !is_no_break_before(nlb) && !is_no_break_after(lb) {
@@ -79,9 +98,8 @@ fn is_no_break_after(lb: LineBreak) -> bool {
     )
 }
 
-/// Wrap logical glyphs according to ASS `WrapStyle` (`0..=3`).
-///
-/// Trailing ASCII spaces (`0x20`) are ignored when checking line-width fit; `\h` (`\u{00A0}`) is kept.
+/// Wrap logical glyphs according to ASS `WrapStyle` (`0..=3`), matching libass
+/// `wrap_lines_naive` + `wrap_lines_rebalance` semantics.
 pub fn wrap_logical_lines(
     glyphs: &[LogicalGlyph],
     wrap_style: i32,
@@ -93,128 +111,142 @@ pub fn wrap_logical_lines(
     if wrap_style == 2 || !max_width_px.is_finite() {
         return vec![glyphs.to_vec()];
     }
-    let greedy = greedy_wrap(glyphs, max_width_px);
-    if greedy.len() <= 1 || wrap_style == 1 {
-        return greedy;
+
+    let n = glyphs.len();
+    // Cumulative pen positions in pixels, approximating libass glyph positions.
+    let mut pos = Vec::with_capacity(n + 1);
+    let mut acc: i64 = 0;
+    for g in glyphs {
+        pos.push(acc);
+        acc = acc.saturating_add(g.adv_26_6 as i64);
     }
+    pos.push(acc);
+    let x = |i: usize| pos[i] as f64 / 64.0;
 
-    // Smart balancing for WrapStyle 0 (upper wider) and WrapStyle 3 (lower wider).
-    if greedy.len() == 2 {
-        return balance_two_lines(glyphs, max_width_px, wrap_style == 0);
-    }
+    // Each line start: (glyph index, linebreak kind: 1 soft, 2 hard/forced).
+    let mut starts: Vec<(usize, u8)> = vec![(0, 0)];
+    let mut s1 = 0usize;
+    let mut last_breakable: Option<usize> = None;
+    let max_w = max_width_px as f64;
 
-    let n_lines = greedy.len();
-    let total_w = trimmed_width_px(glyphs);
-    let mut best = greedy;
-    let mut best_score = balance_score(&best, wrap_style == 0);
-
-    // Probe a narrow set of target widths to balance line lengths without exponential search.
-    for step in 0..=16 {
-        let frac = 0.65 + (step as f32) * 0.025;
-        let target = (total_w / n_lines as f32 * frac).min(max_width_px).max(1.0);
-        let cand = greedy_wrap(glyphs, target);
-        if cand.len() == n_lines {
-            let s = balance_score(&cand, wrap_style == 0);
-            if s < best_score {
-                best_score = s;
-                best = cand;
+    for (i, cur) in glyphs.iter().enumerate() {
+        let s_offset = x(s1);
+        let cur_end = x(i + 1);
+        let len = cur_end - s_offset;
+        let mut break_at: Option<usize> = None;
+        let mut break_type = 0u8;
+        if cur.ch == '\n' {
+            break_type = 2;
+            break_at = Some(i);
+        } else if len >= max_w && cur.ch != ' ' && wrap_style != 2 {
+            break_type = 1;
+            break_at = last_breakable;
+        }
+        if cur.break_after || cur.ch == ' ' || cur.ch == '\t' {
+            last_breakable = Some(i);
+        }
+        if let Some(ba) = break_at
+            && ba + 1 < n
+        {
+            let lead = ba + 1;
+            if starts.last().is_some_and(|(st, _)| *st == lead) {
+                if let Some(last) = starts.last_mut() {
+                    last.1 = break_type;
+                }
+            } else {
+                starts.push((lead, break_type));
             }
+            last_breakable = None;
+            s1 = lead;
         }
     }
-    best
-}
 
-fn greedy_wrap(glyphs: &[LogicalGlyph], max_width_px: f32) -> Vec<Vec<LogicalGlyph>> {
-    let max_26_6 = Fixed26_6::from_f64(max_width_px as f64).0;
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-
-    while start < glyphs.len() {
-        let mut width = 0i32;
-        let mut last_break: Option<usize> = None;
-        let mut idx = start;
-        let mut broke = false;
-
-        while idx < glyphs.len() {
-            let adv = glyphs[idx].adv_26_6;
-            let next_w = width.saturating_add(adv);
-            // Trailing ASCII space does not trigger wrap overflow by itself.
-            if next_w > max_26_6 && !glyphs[idx].is_ascii_space && idx > start {
-                let end = last_break.map(|b| b + 1).unwrap_or(idx);
-                lines.push(glyphs[start..end].to_vec());
-                start = end;
-                while start < glyphs.len() && glyphs[start].is_ascii_space && last_break.is_some() {
-                    // Preserve leading spaces only when the break wasn't at a space.
-                    if start > 0 && glyphs[start - 1].is_ascii_space {
-                        break;
-                    }
-                    start += 1;
+    // libass wrap_lines_rebalance (applies to styles 0 and 3 identically; style 1 disabled).
+    if wrap_style != 1 && starts.len() > 1 {
+        loop {
+            let mut changed = false;
+            let mut k = 1usize;
+            while k < starts.len() {
+                if starts[k].1 != 1 {
+                    k += 1;
+                    continue;
                 }
-                broke = true;
+                let s1i = starts[k - 1].0;
+                let s2i = starts[k].0;
+                let s3i = if k + 1 < starts.len() {
+                    starts[k + 1].0
+                } else {
+                    n
+                };
+                if !(s1i < s2i && s2i < s3i) {
+                    k += 1;
+                    continue;
+                }
+                // rewind_trailing_spaces(s1, s2)
+                let mut w = s2i - 1;
+                while w > s1i && glyphs[w].is_ascii_space {
+                    w -= 1;
+                }
+                let e1_old = w;
+                let mut bw = w;
+                while bw > s1i && !(glyphs[bw].break_after || glyphs[bw].is_ascii_space) {
+                    bw -= 1;
+                }
+                let mut e1 = bw;
+                while e1 > s1i && glyphs[e1].is_ascii_space {
+                    e1 -= 1;
+                }
+                let mut w_new = bw;
+                if glyphs[w_new].ch == ' ' {
+                    w_new += 1;
+                }
+                if w_new == s1i || w_new >= s2i {
+                    k += 1;
+                    continue;
+                }
+                // rewind_trailing_spaces(s2, s3)
+                let mut e2 = s3i - 1;
+                while e2 > s2i && glyphs[e2].is_ascii_space {
+                    e2 -= 1;
+                }
+                let line_len = |a: usize, b_inclusive: usize| -> f64 {
+                    if b_inclusive < a || b_inclusive >= n {
+                        0.0
+                    } else {
+                        (pos[b_inclusive + 1] - pos[a]) as f64 / 64.0
+                    }
+                };
+                let l1 = line_len(s1i, e1_old);
+                let l2 = line_len(s2i, e2);
+                let l1_new = line_len(s1i, e1);
+                let l2_new = line_len(w_new, e2);
+                if (l1_new - l2_new).abs() < (l1 - l2).abs() {
+                    starts[k].0 = w_new;
+                    changed = true;
+                }
+                k += 1;
+            }
+            if !changed {
                 break;
             }
-            width = next_w;
-            if glyphs[idx].break_after {
-                last_break = Some(idx);
-            }
-            idx += 1;
-        }
-        if !broke {
-            lines.push(glyphs[start..].to_vec());
-            break;
         }
     }
-    lines
-}
 
-fn balance_two_lines(
-    glyphs: &[LogicalGlyph],
-    max_width_px: f32,
-    upper_wider: bool,
-) -> Vec<Vec<LogicalGlyph>> {
-    let max_26_6 = Fixed26_6::from_f64(max_width_px as f64).0;
-    let mut best: Option<(f32, usize)> = None;
-    for (i, g) in glyphs.iter().enumerate() {
-        if !g.break_after || i + 1 >= glyphs.len() {
-            continue;
-        }
-        let l1 = trimmed_slice_26_6(&glyphs[..=i]);
-        let l2 = trimmed_slice_26_6(&glyphs[i + 1..]);
-        if l1 > max_26_6 || l2 > max_26_6 {
-            continue;
-        }
-        let w1 = l1 as f32 / 64.0;
-        let w2 = l2 as f32 / 64.0;
-        let diff = (w1 - w2).abs();
-        let penalty = if (upper_wider && w1 < w2) || (!upper_wider && w2 < w1) {
-            1000.0
+    let mut out = Vec::with_capacity(starts.len());
+    for li in 0..starts.len() {
+        let a = starts[li].0;
+        let b = if li + 1 < starts.len() {
+            starts[li + 1].0
         } else {
-            0.0
+            n
         };
-        let score = diff + penalty;
-        if best.is_none_or(|(s, _)| score < s) {
-            best = Some((score, i + 1));
+        if a < b {
+            out.push(glyphs[a..b].to_vec());
+        } else {
+            out.push(Vec::new());
         }
     }
-    if let Some((_, split)) = best {
-        vec![glyphs[..split].to_vec(), glyphs[split..].to_vec()]
-    } else {
-        greedy_wrap(glyphs, max_width_px)
-    }
-}
-
-fn balance_score(lines: &[Vec<LogicalGlyph>], upper_wider: bool) -> f32 {
-    let ws: Vec<f32> = lines.iter().map(|l| trimmed_width_px(l)).collect();
-    let max_w = ws.iter().copied().fold(0.0f32, f32::max);
-    let min_w = ws.iter().copied().fold(f32::MAX, f32::min);
-    let mut penalty = 0.0f32;
-    if ws.len() >= 2
-        && ((upper_wider && ws[0] < *ws.last().unwrap())
-            || (!upper_wider && *ws.last().unwrap() < ws[0]))
-    {
-        penalty = 1000.0;
-    }
-    (max_w - min_w) + penalty
+    out
 }
 
 /// Width of a line in pixels excluding trailing ASCII spaces (`0x20`). Keeps `\h` (`\u{00A0}`).
@@ -233,6 +265,16 @@ pub fn trimmed_slice_26_6(line: &[LogicalGlyph]) -> i32 {
 
 /// Trim trailing ASCII space glyphs (`0x20`) from a visual line (keeps `\h`).
 pub fn trim_trailing_ascii_spaces(line: &mut Vec<LogicalGlyph>) {
+    while line.last().is_some_and(|g| g.is_ascii_space) {
+        line.pop();
+    }
+}
+
+/// Trim leading and trailing ASCII space glyphs (`0x20`), mirroring libass `trim_whitespace`.
+pub fn trim_ascii_spaces(line: &mut Vec<LogicalGlyph>) {
+    while line.first().is_some_and(|g| g.is_ascii_space) {
+        line.remove(0);
+    }
     while line.last().is_some_and(|g| g.is_ascii_space) {
         line.pop();
     }
@@ -284,6 +326,7 @@ mod tests {
             font_id: FontId(0),
             glyph_id: ch as u16,
             adv_26_6: Fixed26_6::from_f64(adv_px as f64).0,
+            glyph_adv_26_6: Fixed26_6::from_f64(adv_px as f64).0,
             x_off_26_6: 0,
             y_off_px: 0.0,
             em_size_px: 20.0,
@@ -314,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn wrap_style_0_vs_3_balance() {
+    fn wrap_style_0_vs_3_libass_rebalance() {
         let mut gs: Vec<LogicalGlyph> = "aaa bbb ccc ddd"
             .chars()
             .map(|c| mk_glyph(c, 10.0, 0))
@@ -324,8 +367,9 @@ mod tests {
         let w3 = wrap_logical_lines(&gs, 3, 105.0);
         assert_eq!(w0.len(), 2);
         assert_eq!(w3.len(), 2);
-        assert!(trimmed_width_px(&w0[0]) >= trimmed_width_px(&w0[1]));
-        assert!(trimmed_width_px(&w3[1]) >= trimmed_width_px(&w3[0]));
+        // Upstream libass rebalance ignores WrapStyle 0/3 differences (FIXME upstream).
+        assert_eq!(trimmed_width_px(&w0[0]), trimmed_width_px(&w3[0]));
+        assert_eq!(trimmed_width_px(&w0[1]), trimmed_width_px(&w3[1]));
     }
 
     #[test]

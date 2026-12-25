@@ -1,0 +1,18 @@
+[Script Info]
+Title: fscx fscy and fsp spacing
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,180)\fscx150\fscy110}Wide text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,180)\fscx75\fscy140}Narrow tall
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,370)\fsp6}Spaced letters
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,370)\fsp-1.5}Tight letters
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,550)\fs58\fscx120}Big scaled

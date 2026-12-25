@@ -45,14 +45,23 @@ pub fn apply_blur(buf: &mut [u8], w: usize, h: usize, sigma: f64) {
     } else {
         let boxes = boxes_for_gauss(s);
         let mut tmp = vec![0f32; w * h];
-        let mut cur: Vec<f32> = buf.iter().map(|&v| v as f32).collect();
+        let mut cur = vec![0f32; w * h];
+        let mut first_pass = true;
         for bw in boxes {
             let r = (bw - 1) / 2;
             if r == 0 {
                 continue;
             }
-            box_blur_h(&cur, &mut tmp, w, h, r);
+            if first_pass {
+                box_blur_h_from_u8(buf, &mut tmp, w, h, r);
+                first_pass = false;
+            } else {
+                box_blur_h(&cur, &mut tmp, w, h, r);
+            }
             box_blur_v(&tmp, &mut cur, w, h, r);
+        }
+        if first_pass {
+            return;
         }
         for (dst, &src) in buf.iter_mut().zip(cur.iter()) {
             *dst = if src >= 254.5 {
@@ -141,6 +150,32 @@ fn boxes_for_gauss(sigma: f64) -> [usize; 3] {
         if 1 < m { wl } else { wu },
         if 2 < m { wl } else { wu },
     ]
+}
+
+fn box_blur_h_from_u8(src: &[u8], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    if w == 0 || h == 0 || r == 0 {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = s as f32;
+        }
+        return;
+    }
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let mut padded = vec![0.0f32; w + 2 * r];
+    for y in 0..h {
+        let row = y * w;
+        let srow = &src[row..row + w];
+        for (p, &s) in padded[r..r + w].iter_mut().zip(srow) {
+            *p = s as f32;
+        }
+        let mut sum: f32 = padded[..=2 * r].iter().copied().sum();
+        let out = &mut dst[row..row + w];
+        for x in 0..w - 1 {
+            out[x] = sum * inv;
+            sum += padded[x + 2 * r + 1];
+            sum -= padded[x];
+        }
+        out[w - 1] = sum * inv;
+    }
 }
 
 fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {

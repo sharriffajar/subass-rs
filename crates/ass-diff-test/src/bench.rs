@@ -56,6 +56,7 @@ pub fn run_bench(fixtures_dir: &Path, cache_enabled: bool, category_filter: Opti
             storage_w: w,
             storage_h: h,
             cache_enabled,
+            default_family: Some("Liberation Sans".into()),
             ..Default::default()
         });
 

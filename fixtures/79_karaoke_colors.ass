@@ -1,0 +1,16 @@
+[Script Info]
+Title: Karaoke with colours and offsets
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,48,&H0000FFFF,&H00FF8000,&H00202020,&H80000000,0,0,0,0,100,100,0,0,1,3,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,180)}{\k60}One {\k80}two {\kf100}three {\kf120}four
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,360)}{\ko80}Outline {\ko80}karaoke {\ko80}reveal
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,540)\c&HFF0080&}{\kt120\kf100}Sweep {\kf100}clock {\kf160}offset

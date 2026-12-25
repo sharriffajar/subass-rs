@@ -18,6 +18,7 @@ publish = false
 
 [workspace.dependencies]
 read-fonts = "0.47.0"
+encoding_rs = "0.8.44"
 skrifa = "0.50.0"
 harfrust = "0.16.2"
 kurbo = "0.13.0"

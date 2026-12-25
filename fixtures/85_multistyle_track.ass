@@ -1,0 +1,16 @@
+[Script Info]
+Title: Many inline style transitions
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,32,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,170)\b1}Bold {\i1}bolditalic {\b0\i0}{\fnDejaVu Sans}DejaVu {\fs44\c&H80FF80&}green big
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,350)}{\bord5\3c&HFF4040&}border {\fscx130\fsp3}wide {\frz10\fay0.1}tilted {\u1\s1}decorated
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,530)\fnIPAGothic\fs36}日本語 {\fnLiberation Sans\fs32\c&HFFC080&}Latin {\alpha&H60&}semi {\alpha&H00&}opaque

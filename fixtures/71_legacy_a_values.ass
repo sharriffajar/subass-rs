@@ -1,0 +1,24 @@
+[Script Info]
+Title: Legacy SSA alignment tag values
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,34,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,190)\a1}legacy a1
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,190)\a2}legacy a2
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(960,190)\a3}legacy a3
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,340)\a4}legacy a4
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,340)\a5}legacy a5
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(960,340)\a6}legacy a6
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,490)\a7}legacy a7
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,490)\a8}legacy a8
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(960,490)\a9}legacy a9
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(320,620)\a10}legacy a10
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(960,620)\a11}legacy a11

@@ -1,0 +1,17 @@
+[Script Info]
+Title: Layer ordering with overlapping events
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3,2,5,40,40,40,1
+Style: Alt,Liberation Sans,52,&H0000FFFF,&H000000FF,&H00402020,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 2,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(640,360)}TOP LAYER
+Dialogue: 1,0:00:00.00,0:00:05.00,Alt,,0,0,0,,{\pos(610,390)\frz-8}mid layer shadow
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(680,330)\c&H4080FF&\p1}m -180 -60 l 180 -60 180 60 -180 60{\p0}

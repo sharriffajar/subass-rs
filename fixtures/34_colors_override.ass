@@ -1,0 +1,19 @@
+[Script Info]
+Title: Override colours 1c-4c and \c
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,44,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,4,3,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,180)\c&H00FFFF&}Yellow primary
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,180)\1c&HFF8800&}Orange one
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,360)\3c&H4040FF&\bord5}Blue outline
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,360)\4c&H00FF00&\shad4}Green shadow
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(340,540)\c&HFFFFFF&\alpha&H80&}Half visible
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(900,540)\c&H0000FF&}Red primary

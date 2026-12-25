@@ -75,6 +75,14 @@ pub struct RenderConfig {
     pub glyph_cache_bytes: usize,
     pub glyph_cache_max_entries: usize,
     pub outline_cache_bytes: usize,
+    /// Default fallback font family configured via `ass_set_fonts`.
+    pub default_family: Option<String>,
+    /// Default fallback font file configured via `ass_set_fonts`.
+    pub default_font: Option<String>,
+    /// User style for libass selective style overrides.
+    pub selective_style_override: Option<StyleData>,
+    /// `ASS_OverrideBits` bitmask enabling selective style overrides.
+    pub selective_override_bits: i32,
 }
 
 impl Default for RenderConfig {
@@ -97,6 +105,10 @@ impl Default for RenderConfig {
             glyph_cache_bytes: 32 * 1024 * 1024,
             glyph_cache_max_entries: 0,
             outline_cache_bytes: 16 * 1024 * 1024,
+            default_family: None,
+            default_font: None,
+            selective_style_override: None,
+            selective_override_bits: 0,
         }
     }
 }
@@ -282,6 +294,7 @@ fn hash_positioned_event(
         g.underline.hash(&mut h);
         g.strike_out.hash(&mut h);
         g.adv_px.to_bits().hash(&mut h);
+        g.glyph_adv_px.to_bits().hash(&mut h);
         g.asc_px.to_bits().hash(&mut h);
         g.desc_px.to_bits().hash(&mut h);
         g.karaoke_prog.to_bits().hash(&mut h);
@@ -296,6 +309,8 @@ fn hash_positioned_event(
         d.y_px.to_bits().hash(&mut h);
         d.scale_x.to_bits().hash(&mut h);
         d.scale_y.to_bits().hash(&mut h);
+        d.y_offset_px.to_bits().hash(&mut h);
+        d.asc_px.to_bits().hash(&mut h);
         d.fill_color.hash(&mut h);
         d.outline_color.hash(&mut h);
         d.shadow_color.hash(&mut h);
