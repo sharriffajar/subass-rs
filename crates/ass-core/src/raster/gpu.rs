@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use tiny_skia::{FillRule, Transform};
 
+use kurbo::{BezPath, PathEl};
+
 use crate::cache::{GlyphBitmapCache, OutlineCache};
 use crate::fonts::Library;
 use crate::layout::{PositionedDrawing, PositionedEvent, PositionedGlyph};
@@ -64,6 +66,67 @@ pub struct GpuEffectLayer {
     pub opacity: f32,
     /// Optional karaoke sweep split (`\kf`/`\K`) applied after blur.
     pub sweep: Option<GpuSweep>,
+}
+
+/// Flattened closed line segments `[x0, y0, x1, y1]` in layer-local pixel coordinates
+/// for GPU non-zero winding fill rasterization.
+#[derive(Debug, Clone)]
+pub struct GpuVectorFill {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    /// Flattened directed segments `[x0, y0, x1, y1]` relative to `(x, y)`.
+    pub segments: Vec<[f32; 4]>,
+    pub color: u32,
+    pub kind: ImageKind,
+}
+
+/// Flatten a `kurbo::BezPath` into closed non-horizontal line segments `[x0, y0, x1, y1]`
+/// shifted by `(tx_x, tx_y)` for GPU non-zero winding fill rasterization.
+pub fn flatten_bezpath_to_segments(
+    path: &BezPath,
+    tx_x: f32,
+    tx_y: f32,
+    tolerance: f64,
+) -> Vec<[f32; 4]> {
+    let mut segs = Vec::new();
+    let mut start: Option<(f32, f32)> = None;
+    let mut cur: Option<(f32, f32)> = None;
+    let push_seg = |segs: &mut Vec<[f32; 4]>, a: (f32, f32), b: (f32, f32)| {
+        if (b.1 - a.1).abs() >= 1e-6 && a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite() {
+            segs.push([a.0, a.1, b.0, b.1]);
+        }
+    };
+    let tol = tolerance.max(0.05);
+    kurbo::flatten(path.iter(), tol, |el| match el {
+        PathEl::MoveTo(p) => {
+            if let (Some(c), Some(s)) = (cur, start) {
+                push_seg(&mut segs, c, s);
+            }
+            let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
+            start = Some(pt);
+            cur = Some(pt);
+        }
+        PathEl::LineTo(p) => {
+            let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
+            if let Some(c) = cur {
+                push_seg(&mut segs, c, pt);
+            }
+            cur = Some(pt);
+        }
+        PathEl::ClosePath => {
+            if let (Some(c), Some(s)) = (cur, start) {
+                push_seg(&mut segs, c, s);
+            }
+            cur = start;
+        }
+        _ => {}
+    });
+    if let (Some(c), Some(s)) = (cur, start) {
+        push_seg(&mut segs, c, s);
+    }
+    segs
 }
 
 /// One layer in a GPU-rendered frame, preserving CPU emission order.

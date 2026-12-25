@@ -38,6 +38,9 @@
 
 mod atlas;
 mod effect;
+pub mod vector;
+
+pub use vector::VectorFillRasterizer;
 
 use std::borrow::Cow;
 use std::fmt;

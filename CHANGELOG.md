@@ -67,6 +67,16 @@ change set.
   (`heavy_4k`); GPU composite-only medians `0.788 / 0.586 / 0.996 / 1.588 /
   2.532 ms` (beating milestone 3 composite-only on `blur_1080p`, `heavy_1080p`,
   and `heavy_4k`, and tying `layered_1080p`); all `max_delta <= 2`.
+- **GPU vector fill rasterizer (`ass-gpu` milestone 5):** added `GpuVectorFill`
+  and `flatten_bezpath_to_segments` in `ass-core`, plus
+  `VectorFillRasterizer` (`vector.rs` / `vector_fill.wgsl`) in `ass-gpu` with
+  no new runtime dependencies and `#![forbid(unsafe_code)]`. Uses 8-px
+  horizontal band binning, 8×4 (32-sample) non-zero winding coverage, and
+  `Rgba32Float` data textures (`filterable: false`) so it works across Vulkan
+  and GL without fragment storage-buffer limits. Verified on both local GL
+  llvmpipe and real **Vulkan Tesla T4 (NVIDIA, driver `580.82.7.0`)** with
+  `ASS_GPU_REQUIRE_DEVICE=1`: `gpu_vector_fill` 4/4, `gpu_composite` 14/14,
+  unit 6/6, doctest 1/1.
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
