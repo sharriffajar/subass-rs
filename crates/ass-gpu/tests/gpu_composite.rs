@@ -2,7 +2,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use ass_core::parser::parse_script;
-use ass_core::{ImageKind, Library, LibraryConfig, RenderConfig, RenderedImage, Renderer};
+use ass_core::raster::blur::{apply_be, apply_blur};
+use ass_core::{
+    GpuEffectLayer, GpuLayer, ImageKind, Library, LibraryConfig, RenderConfig, RenderedImage,
+    Renderer,
+};
 use ass_gpu::{GpuCompositeError, GpuCompositor};
 
 struct Gpu {
@@ -485,6 +489,332 @@ fn validates_format_target_and_layers() {
                 wgpu::Color::TRANSPARENT
             ),
             Err(GpuCompositeError::LayerTooLarge { index: 0, .. })
+        ));
+    });
+}
+
+fn synthetic_effect_alpha(w: u32, h: u32) -> Vec<u8> {
+    let mut alpha = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            if x >= 3 && x + 3 < w && y >= 3 && y + 3 < h {
+                alpha[idx] = ((x * 13 + y * 17 + 41) % 200 + 30) as u8;
+            }
+            if (x == w / 2 && y >= 4 && y + 4 < h) || (y == h / 2 && x >= 2 && x + 2 < w) {
+                alpha[idx] = 255;
+            }
+        }
+    }
+    alpha
+}
+
+fn effect_layer(x: i32, y: i32, w: u32, h: u32, alpha: Vec<u8>, color: u32) -> GpuEffectLayer {
+    GpuEffectLayer {
+        x,
+        y,
+        w,
+        h,
+        stride: w as usize,
+        alpha,
+        cutout: None,
+        clip: None,
+        color,
+        kind: ImageKind::Shadow,
+        blur_be: 0,
+        blur_sigma: 0.0,
+        offset_x: 0,
+        offset_y: 0,
+        opacity: 1.0,
+    }
+}
+
+fn cpu_finalized_effect_layer(layer: &GpuEffectLayer) -> RenderedImage {
+    let w = layer.w as usize;
+    let h = layer.h as usize;
+    let mut blurred = vec![0u8; w * h];
+    for row in 0..h {
+        let src = row * layer.stride;
+        blurred[row * w..(row + 1) * w].copy_from_slice(&layer.alpha[src..src + w]);
+    }
+    if layer.blur_be > 0 {
+        apply_be(&mut blurred, w, h, layer.blur_be);
+    }
+    if layer.blur_sigma > 0.0 {
+        apply_blur(&mut blurred, w, h, layer.blur_sigma as f64);
+    }
+    let mut alpha = vec![0u8; w * h];
+    for row in 0..h {
+        for col in 0..w {
+            let src_x = col as i32 - layer.offset_x;
+            let src_y = row as i32 - layer.offset_y;
+            let mut a = if src_x >= 0 && src_y >= 0 && (src_x as usize) < w && (src_y as usize) < h
+            {
+                blurred[src_y as usize * w + src_x as usize] as f32
+            } else {
+                0.0
+            };
+            let local = row * layer.stride + col;
+            if let Some(cutout) = &layer.cutout {
+                a = (a - cutout[local] as f32).max(0.0);
+            }
+            if let Some(clip) = &layer.clip {
+                a = ((a * clip[local] as f32) + 127.0).floor() / 255.0;
+            }
+            if layer.opacity < 0.9999 {
+                a = (a * layer.opacity.clamp(0.0, 1.0) + 0.5).floor();
+            }
+            alpha[row * w + col] = a.clamp(0.0, 255.0) as u8;
+        }
+    }
+    RenderedImage {
+        x: layer.x,
+        y: layer.y,
+        w: layer.w,
+        h: layer.h,
+        stride: w,
+        alpha,
+        color: layer.color,
+        kind: layer.kind,
+    }
+}
+
+fn render_effect_layers(
+    gpu: &Gpu,
+    compositor: &mut GpuCompositor,
+    width: u32,
+    height: u32,
+    layers: &[GpuEffectLayer],
+) -> Vec<u8> {
+    let wrapped: Vec<GpuLayer> = layers.iter().cloned().map(GpuLayer::Effect).collect();
+    let texture = compositor
+        .render_frame_to_texture(
+            &gpu.device,
+            &gpu.queue,
+            width,
+            height,
+            &wrapped,
+            wgpu::Color::TRANSPARENT,
+        )
+        .unwrap();
+    readback(&gpu.device, &gpu.queue, &texture, width, height)
+}
+
+#[test]
+fn effect_fixtures_match_cpu_reference() {
+    with_gpu(|gpu| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![root.join("fixtures/fonts")],
+            ..Default::default()
+        });
+        let cases = [
+            ("12_blur_be_large_sigma.ass", 1000),
+            ("53_tween_border_blur.ass", 1000),
+            ("60_blur_mix.ass", 1000),
+            ("89_layoutres_blur.ass", 1000),
+            ("90_shadow_neg_alpha.ass", 1000),
+            ("16_heavy_typeset_combo.ass", 1800),
+            ("100_heavy_layered_combo.ass", 1000),
+        ];
+        let (w, h) = (1280u32, 720u32);
+        let cfg = RenderConfig {
+            frame_w: w,
+            frame_h: h,
+            storage_w: w,
+            storage_h: h,
+            default_family: Some("Liberation Sans".into()),
+            ..Default::default()
+        };
+        let mut compositor =
+            GpuCompositor::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        for (fixture, t) in cases {
+            let bytes = std::fs::read(root.join("fixtures").join(fixture)).unwrap();
+            let track = parse_script(&bytes);
+            let mut cpu = Renderer::new(cfg.clone());
+            let (images, _) = cpu.render_frame(&lib, &track, t);
+            let expected = cpu_premultiplied(images, w, h);
+            let mut gpu_renderer = Renderer::new(cfg.clone());
+            let layers = gpu_renderer.render_gpu_frame(&lib, &track, t);
+            assert!(
+                layers
+                    .iter()
+                    .any(|layer| matches!(layer, GpuLayer::Effect(_))),
+                "{fixture} should emit GPU effect layers"
+            );
+            let texture = compositor
+                .render_frame_to_texture(
+                    &gpu.device,
+                    &gpu.queue,
+                    w,
+                    h,
+                    &layers,
+                    wgpu::Color::TRANSPARENT,
+                )
+                .unwrap();
+            let actual = readback(&gpu.device, &gpu.queue, &texture, w, h);
+            eprintln!("{fixture}: layers={}", layers.len());
+            assert_pixels_close(&expected, &actual, 2);
+        }
+    });
+}
+
+#[test]
+fn synthetic_effect_blur_modes_match_cpu_reference() {
+    with_gpu(|gpu| {
+        let (width, height) = (40u32, 32u32);
+        let mut compositor =
+            GpuCompositor::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let cases = [
+            ("be", 2, 0.0f32),
+            ("gaussian", 0, 1.4),
+            ("box", 0, 5.5),
+            ("be_gaussian", 1, 2.5),
+        ];
+        for (name, be, sigma) in cases {
+            let w = 24u32;
+            let h = 20u32;
+            let mut layer = effect_layer(
+                5,
+                4,
+                w,
+                h,
+                synthetic_effect_alpha(w, h),
+                color(255, 255, 255, 255),
+            );
+            layer.blur_be = be;
+            layer.blur_sigma = sigma;
+            let actual =
+                render_effect_layers(gpu, &mut compositor, width, height, &[layer.clone()]);
+            let expected_image = cpu_finalized_effect_layer(&layer);
+            let expected = cpu_premultiplied(&[expected_image], width, height);
+            eprintln!("blur mode {name}");
+            assert_pixels_close(&expected, &actual, 2);
+        }
+    });
+}
+
+#[test]
+fn synthetic_effect_shadow_offset_matches_cpu_reference() {
+    with_gpu(|gpu| {
+        let (width, height) = (32u32, 28u32);
+        let mut compositor =
+            GpuCompositor::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        for (offset_x, offset_y) in [(3, -2), (-4, 5)] {
+            let w = 20u32;
+            let h = 18u32;
+            let mut layer = effect_layer(
+                6,
+                5,
+                w,
+                h,
+                synthetic_effect_alpha(w, h),
+                color(20, 140, 220, 220),
+            );
+            layer.offset_x = offset_x;
+            layer.offset_y = offset_y;
+            let actual =
+                render_effect_layers(gpu, &mut compositor, width, height, &[layer.clone()]);
+            let expected_image = cpu_finalized_effect_layer(&layer);
+            let expected = cpu_premultiplied(&[expected_image], width, height);
+            eprintln!("shadow offset ({offset_x}, {offset_y})");
+            assert_pixels_close(&expected, &actual, 2);
+        }
+    });
+}
+
+#[test]
+fn synthetic_effect_cutout_clip_opacity_match_cpu_reference() {
+    with_gpu(|gpu| {
+        let (width, height) = (36u32, 30u32);
+        let mut compositor =
+            GpuCompositor::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let w = 28u32;
+        let h = 22u32;
+        let alpha = synthetic_effect_alpha(w, h);
+        let cutout: Vec<u8> = (0..w * h).map(|i| ((i * 7 + 3) % 160) as u8).collect();
+        let clip: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                if (x + y) % 3 == 0 { 128 } else { 255 }
+            })
+            .collect();
+        let mut layer = effect_layer(4, 3, w, h, alpha, color(200, 90, 40, 170));
+        layer.blur_be = 1;
+        layer.blur_sigma = 1.2;
+        layer.offset_x = 2;
+        layer.offset_y = -1;
+        layer.cutout = Some(cutout);
+        layer.clip = Some(clip);
+        layer.opacity = 0.6;
+        let actual = render_effect_layers(gpu, &mut compositor, width, height, &[layer.clone()]);
+        let expected_image = cpu_finalized_effect_layer(&layer);
+        let expected = cpu_premultiplied(&[expected_image], width, height);
+        assert_pixels_close(&expected, &actual, 2);
+    });
+}
+
+#[test]
+fn validates_effect_layer_buffers() {
+    with_gpu(|gpu| {
+        let mut compositor =
+            GpuCompositor::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let base = effect_layer(0, 0, 4, 2, vec![255; 8], color(255, 255, 255, 255));
+
+        let mut bad_stride = base.clone();
+        bad_stride.stride = 3;
+        bad_stride.alpha = vec![255; 6];
+        let mut short_alpha = base.clone();
+        short_alpha.alpha = vec![255; 7];
+        let mut short_cutout = base.clone();
+        short_cutout.cutout = Some(vec![0; 7]);
+        let mut short_clip = base.clone();
+        short_clip.clip = Some(vec![0; 7]);
+        let mut too_wide = base.clone();
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        too_wide.w = max_dim + 1;
+        too_wide.stride = too_wide.w as usize;
+        too_wide.alpha = vec![0; too_wide.stride * too_wide.h as usize];
+
+        for (name, layer) in [
+            ("stride", bad_stride),
+            ("alpha", short_alpha),
+            ("cutout", short_cutout),
+            ("clip", short_clip),
+        ] {
+            let wrapped = [GpuLayer::Effect(layer)];
+            let err = compositor
+                .render_frame_to_texture(
+                    &gpu.device,
+                    &gpu.queue,
+                    8,
+                    8,
+                    &wrapped,
+                    wgpu::Color::TRANSPARENT,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, GpuCompositeError::InvalidLayer { index: 0, .. }),
+                "{name} case returned {err:?}"
+            );
+        }
+
+        let wrapped = [GpuLayer::Effect(too_wide.clone())];
+        let err = compositor
+            .render_frame_to_texture(
+                &gpu.device,
+                &gpu.queue,
+                8,
+                8,
+                &wrapped,
+                wgpu::Color::TRANSPARENT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GpuCompositeError::LayerTooLarge { index: 0, .. }
         ));
     });
 }

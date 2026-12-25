@@ -5,8 +5,8 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 Post-`0.1.0` roadmap items #4–#9 plus the optional GPU compositing/texture
-export milestone. The workspace version remains `0.1.0`; no version bump, tag,
-or release is included in this change set.
+export and deferred blur/shadow effect milestones. The workspace version remains
+`0.1.0`; no version bump, tag, or release is included in this change set.
 
 ### Added
 
@@ -18,6 +18,16 @@ or release is included in this change set.
   packing, multi-page batches, reusable page textures, and a reusable instance
   buffer. Includes parity tests against a CPU premultiplied reference and the
   `composite_bench` example.
+- **GPU blur/shadow effect pipeline (`ass-gpu` milestone 2):** `ass-core` now
+  emits `GpuLayer::{Image,Effect}` with raw CPU masks and deferred
+  `GpuEffectLayer` metadata (blur `\be`/`\blur`, shadow offset, outline
+  cutout, clip, opacity) through `Renderer::render_gpu_frame`, sharing event
+  geometry collection and the cached-glyph path with the CPU rasterizer for AA
+  parity. `ass-gpu` applies separable binomial `\be`, Gaussian/box `\blur`,
+  shadow shift, cutout, clip, and opacity in render passes (`blur.wgsl` /
+  `finalize.wgsl` with `Rgba16Float` ping-pong intermediates), then composites
+  premultiplied. Line boxes (`BorderStyle = 3`) and partially swept karaoke
+  with blur still finalize on CPU. Includes the `effect_bench` example.
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
@@ -77,9 +87,9 @@ or release is included in this change set.
 - **Parity:** 139/139 rows pass across 100 fixtures. Dialogue: minimum
   `SSIM_RGB 0.9738`, maximum `bbox_delta_px 1`. Typesetting: minimum
   `SSIM_RGB 0.9573`, maximum `bbox_delta_px 2`.
-- **Tests:** `ass-core` 40 tests, `ass-capi` 6 tests, `ass-gpu` 5 unit tests +
-  5 GPU integration tests + 1 doctest, and `abi_layout` 1 test; all pass. Clippy
-  `-D warnings` is clean for the workspace excluding `ass-diff-test` and for
+- **Tests:** `ass-core` 40 tests, `ass-capi` 6 tests, `ass-gpu` 6 unit tests +
+  10 GPU integration tests + 1 doctest, and `abi_layout` 1 test; all pass.
+  Clippy `-D warnings` and rustfmt checks on touched files are clean, including
   `ass-diff-test --all-targets`.
 - **GPU compositing (Vulkan Tesla T4 via Colab, release, composite + wait):**
   GPU integration tests pass with max delta ≤ 2 bytes against the CPU
@@ -88,6 +98,19 @@ or release is included in this change set.
   heavy typesetting 1080p `0.320 ms` (`10.182 ms`), dialogue 4K `0.354 ms`
   (`13.002 ms`), heavy typesetting 4K `0.860 ms` (`41.542 ms`). Tests also pass
   on local GL llvmpipe.
+- **GPU effects (Vulkan Tesla T4 via Colab and local GL llvmpipe):** 7 effect
+  fixtures (blur `\be`/Gaussian/box, tweened border blur, layout-res blur,
+  negative-alpha shadows, layered clip/karaoke combos) match the CPU reference
+  with max delta ≤ 2 bytes (`12_blur_be_large_sigma` and
+  `90_shadow_neg_alpha` max delta 1); synthetic `\be`/Gaussian/box blur, shadow
+  offset, cutout, clip, and opacity tests pass with max delta ≤ 2 (`\be` delta
+  0), along with effect buffer validation errors. `effect_bench` release T4
+  uncached end-to-end median (CPU frame + naive composite vs GPU
+  `render_gpu_frame` + effect pipeline + composite, including wait):
+  blur 1080p `9.43 → 5.60 ms`, shadow 1080p `14.02 → 8.46 ms`, heavy 1080p
+  `16.55 → 5.48 ms`, layered 1080p `26.30 → 11.42 ms`, heavy 4K
+  `57.63 → 9.35 ms`; composite-only GPU median `1.009 / 0.733 / 1.124 / 1.786
+  / 2.725 ms`.
 - **Fuzzing:** bounded ASan campaigns with `-rss_limit_mb=512 -timeout=10`:
   `fuzz_render` 5,095 executions in 181 s (peak RSS 467 MiB), `fuzz_capi` 3,761
   executions in 181 s (peak RSS 456 MiB), and `fuzz_parse` 22,911 executions in
@@ -107,8 +130,9 @@ or release is included in this change set.
   (median / p95).
 - **ABI/pure-Rust/supply-chain:** `cargo audit` and `cargo deny check` pass;
   `readelf`/`nm` show no FreeType/HarfBuzz/FriBidi/Fontconfig links or symbols
-  and `SONAME libass.so.9`; `dlopen_probe`, `mpv`, and `ffmpeg` smoke tests pass
-  with `target/release/libass.so.9`.
+  and `SONAME libass.so.9`; `cargo tree -p ass-capi` contains no `wgpu`; the
+  `read-fonts` dependency is single-version; `dlopen_probe`, `mpv`, and `ffmpeg`
+  smoke tests pass with `target/release/libass.so.9`.
 
 ## [0.1.0] - 2026-12-24
 

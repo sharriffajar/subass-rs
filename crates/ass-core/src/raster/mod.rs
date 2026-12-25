@@ -13,14 +13,15 @@
 pub mod blur;
 pub mod clip;
 pub mod drawing;
+pub mod gpu;
 pub mod transform3d;
 
 use std::collections::BTreeMap;
 
 use kurbo::{BezPath, PathEl};
+use read_fonts::TableProvider;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use read_fonts::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Stroke, Transform};
 
@@ -33,7 +34,7 @@ use crate::{ImageKind, RenderConfig, RenderedImage};
 use blur::{apply_be, apply_blur};
 use clip::apply_clip;
 
-use transform3d::{apply_glyph_transform, GlyphTransformSpec};
+use transform3d::{GlyphTransformSpec, apply_glyph_transform};
 
 const MAX_LAYER_PIXELS: usize = 64 * 1024 * 1024;
 
@@ -47,7 +48,8 @@ impl OutlinePen for KurboPen {
         self.0.line_to((x as f64, y as f64));
     }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.0.quad_to((cx0 as f64, cy0 as f64), (x as f64, y as f64));
+        self.0
+            .quad_to((cx0 as f64, cy0 as f64), (x as f64, y as f64));
     }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
         self.0.curve_to(
@@ -186,7 +188,13 @@ fn rasterize_line_boxes(
         let bx1 = (b.x + b.width + b.pad_x).ceil() as i32;
         let by1 = (b.y_top + b.height + b.pad_y).ceil() as i32;
 
-        let emit_box = |rx0: i32, ry0: i32, rx1: i32, ry1: i32, color: u32, kind: ImageKind, out: &mut Vec<RenderedImage>| {
+        let emit_box = |rx0: i32,
+                        ry0: i32,
+                        rx1: i32,
+                        ry1: i32,
+                        color: u32,
+                        kind: ImageKind,
+                        out: &mut Vec<RenderedImage>| {
             if (color & 0xFF) >= 0xFF {
                 return;
             }
@@ -222,17 +230,21 @@ fn rasterize_line_boxes(
         if b.shad_x_px != 0.0 || b.shad_y_px != 0.0 {
             let sx = b.shad_x_px.round() as i32;
             let sy = b.shad_y_px.round() as i32;
-            emit_box(bx0 + sx, by0 + sy, bx1 + sx, by1 + sy, b.shadow_color, ImageKind::Shadow, out);
+            emit_box(
+                bx0 + sx,
+                by0 + sy,
+                bx1 + sx,
+                by1 + sy,
+                b.shadow_color,
+                ImageKind::Shadow,
+                out,
+            );
         }
         emit_box(bx0, by0, bx1, by1, b.box_color, ImageKind::Outline, out);
     }
 }
 
-fn stroke_path_anisotropic(
-    path: &tiny_skia::Path,
-    bx: f32,
-    by: f32,
-) -> Option<tiny_skia::Path> {
+fn stroke_path_anisotropic(path: &tiny_skia::Path, bx: f32, by: f32) -> Option<tiny_skia::Path> {
     if bx <= 0.0 && by <= 0.0 {
         return None;
     }
@@ -248,7 +260,9 @@ fn stroke_path_anisotropic(
     let rx = bx.max(0.05);
     let ry = by.max(0.05);
     let ratio_x = ry / rx;
-    let scaled_in = path.clone().transform(Transform::from_scale(ratio_x, 1.0))?;
+    let scaled_in = path
+        .clone()
+        .transform(Transform::from_scale(ratio_x, 1.0))?;
     let stroke = Stroke {
         width: ry * 2.0,
         line_cap: LineCap::Round,
@@ -330,14 +344,8 @@ fn load_glyph_outline(
                 }
             }
             // skrifa emits Y-up; flip Y-down and apply glyph scale.
-            let xf = kurbo::Affine::new([
-                g.scale_x as f64,
-                0.0,
-                0.0,
-                -(g.scale_y as f64),
-                0.0,
-                0.0,
-            ]);
+            let xf =
+                kurbo::Affine::new([g.scale_x as f64, 0.0, 0.0, -(g.scale_y as f64), 0.0, 0.0]);
             raw.apply_affine(xf);
             local.extend(raw);
         }
@@ -347,7 +355,10 @@ fn load_glyph_outline(
     // transforms the combined outline with the glyph).
     let adv_px = g.glyph_adv_px as f64;
     if (g.underline || g.strike_out) && adv_px != 0.0 && adv_px.is_finite() {
-        let upem = font.head().map(|h| h.units_per_em() as f64).unwrap_or(1000.0);
+        let upem = font
+            .head()
+            .map(|h| h.units_per_em() as f64)
+            .unwrap_or(1000.0);
         let unit_px = g.size_px as f64 / upem.max(1.0);
         let scale_y = g.scale_y as f64;
         if g.underline
@@ -570,22 +581,83 @@ fn composite_glyph_mask(
     }
 }
 
-fn rasterize_event_glyph_cached(
+struct CachedGlyph {
+    ix: i32,
+    iy: i32,
+    fill: GlyphMask,
+    outline: Option<GlyphMask>,
+    has_bord: bool,
+}
+
+struct SweepGroup {
+    primary: u32,
+    secondary: u32,
+    split_x: f32,
+    rtl: bool,
+    glyphs: Vec<usize>,
+}
+
+struct GlyphCacheLayout {
+    cached: Vec<CachedGlyph>,
+    fill_all_indices: Vec<usize>,
+    fill_groups: BTreeMap<FillKey, Vec<usize>>,
+    outline_groups: BTreeMap<OutlineKey, Vec<usize>>,
+    shadow_groups: BTreeMap<ShadowKey, (Vec<usize>, bool)>,
+    sweep_groups: Vec<SweepGroup>,
+    x0: i32,
+    y0: i32,
+    w: u32,
+    h: u32,
+}
+
+enum GlyphCacheBuild {
+    Ready(GlyphCacheLayout),
+    Empty,
+    Failed,
+}
+
+impl GlyphCacheLayout {
+    fn len(&self) -> usize {
+        self.w as usize * self.h as usize
+    }
+
+    fn compose_region(
+        &self,
+        indices: &[usize],
+        use_outline: bool,
+        x0: i32,
+        y0: i32,
+        w: u32,
+        h: u32,
+    ) -> Option<Vec<u8>> {
+        let mut buf = alloc_zero_vec(w as usize * h as usize)?;
+        for &i in indices {
+            let d = &self.cached[i];
+            let mask = if use_outline {
+                d.outline.as_ref()
+            } else {
+                Some(&d.fill)
+            };
+            if let Some(m) = mask {
+                composite_glyph_mask(&mut buf, w as usize, h as usize, x0, y0, m, d.ix, d.iy);
+            }
+        }
+        Some(buf)
+    }
+
+    fn compose(&self, indices: &[usize], use_outline: bool) -> Option<Vec<u8>> {
+        self.compose_region(indices, use_outline, self.x0, self.y0, self.w, self.h)
+    }
+}
+
+fn build_glyph_cache_layout(
     lib: &Library,
     ev: &PositionedEvent,
     embedded: &[EmbeddedFont],
     cfg: &RenderConfig,
     mut outline_cache: Option<&mut OutlineCache>,
     glyph_cache: &mut GlyphBitmapCache,
-    out: &mut Vec<RenderedImage>,
-) -> bool {
-    struct CachedGlyph {
-        ix: i32,
-        iy: i32,
-        fill: GlyphMask,
-        outline: Option<GlyphMask>,
-        has_bord: bool,
-    }
+) -> GlyphCacheBuild {
     let mut cached: Vec<CachedGlyph> = Vec::with_capacity(ev.glyphs.len());
     for g in &ev.glyphs {
         let (ix, qx) = split_subpx(g.x_px);
@@ -602,7 +674,7 @@ fn rasterize_event_glyph_cached(
             &mut outline_cache,
             glyph_cache,
         ) else {
-            return false;
+            return GlyphCacheBuild::Failed;
         };
         let has_bord = g.border_style == 1 && (g.bord_x_px > 0.0 || g.bord_y_px > 0.0);
         let outline = if has_bord {
@@ -619,7 +691,7 @@ fn rasterize_event_glyph_cached(
                 glyph_cache,
             ) {
                 Some(m) => Some(m),
-                None => return false,
+                None => return GlyphCacheBuild::Failed,
             }
         } else {
             None
@@ -633,19 +705,9 @@ fn rasterize_event_glyph_cached(
         });
     }
 
-    type OutlineKey = (u32, i32, i32, i32, i32);
-    type ShadowKey = (u32, i32, i32, i32, i32, i32, i32);
-    type FillKey = (u32, i32, i32);
     let mut fill_groups: BTreeMap<FillKey, Vec<usize>> = BTreeMap::new();
     let mut outline_groups: BTreeMap<OutlineKey, Vec<usize>> = BTreeMap::new();
     let mut shadow_groups: BTreeMap<ShadowKey, (Vec<usize>, bool)> = BTreeMap::new();
-    struct SweepGroup {
-        primary: u32,
-        secondary: u32,
-        split_x: f32,
-        rtl: bool,
-        glyphs: Vec<usize>,
-    }
     let mut sweep_groups: Vec<SweepGroup> = Vec::new();
     let mut fill_all_indices: Vec<usize> = Vec::new();
     let mut max_bord_x = 0.0f32;
@@ -729,7 +791,7 @@ fn rasterize_event_glyph_cached(
         }
     }
     if fill_all_indices.is_empty() {
-        return true;
+        return GlyphCacheBuild::Empty;
     }
 
     let mut min_x = i32::MAX;
@@ -751,7 +813,7 @@ fn rasterize_event_glyph_cached(
         max_y = max_y.max(bottom);
     }
     if min_x == i32::MAX {
-        return true;
+        return GlyphCacheBuild::Empty;
     }
     let blur_pad = 2i32;
     let pad_x = max_bord_x.ceil() as i32 + max_shad_x.ceil() as i32 + blur_pad;
@@ -761,158 +823,39 @@ fn rasterize_event_glyph_cached(
     let x1 = (max_x + pad_x).min(cfg.frame_w as i32 + blur_pad);
     let y1 = (max_y + pad_y).min(cfg.frame_h as i32 + blur_pad);
     if x1 <= x0 || y1 <= y0 {
-        return true;
+        return GlyphCacheBuild::Empty;
     }
-    let w = (x1 - x0) as u32;
-    let h = (y1 - y0) as u32;
-    let wu = w as usize;
-    let hu = h as usize;
-    let buf_len = wu * hu;
+    GlyphCacheBuild::Ready(GlyphCacheLayout {
+        cached,
+        fill_all_indices,
+        fill_groups,
+        outline_groups,
+        shadow_groups,
+        sweep_groups,
+        x0,
+        y0,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    })
+}
 
-    let mut fill_all_buf: Option<Vec<u8>> = if outline_groups.is_empty() {
-        None
-    } else {
-        let Some(mut buf) = alloc_zero_vec(buf_len) else {
-            return false;
-        };
-        for &i in &fill_all_indices {
-            let d = &cached[i];
-            composite_glyph_mask(&mut buf, wu, hu, x0, y0, &d.fill, d.ix, d.iy);
-        }
-        Some(buf)
-    };
-
-    let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
-    for (okey, idxs) in &outline_groups {
-        let Some(mut buf) = alloc_zero_vec(buf_len) else {
-            return false;
-        };
-        for &i in idxs {
-            let d = &cached[i];
-            if let Some(m) = &d.outline {
-                composite_glyph_mask(&mut buf, wu, hu, x0, y0, m, d.ix, d.iy);
-            }
-        }
-        rendered_outlines.insert(*okey, buf);
-    }
-
-    // 1. Shadow layers (2), reusing a single matching outline mask when possible.
-    for ((color, sx_q, sy_q, bx_q, by_q, _be, _blur_q), (idxs, has_bord)) in shadow_groups {
-        let sx = (sx_q as f32 / 64.0).round() as i32;
-        let sy = (sy_q as f32 / 64.0).round() as i32;
-        let reused = if has_bord {
-            rendered_outlines
-                .iter()
-                .find(|(k, _)| k.1 == bx_q && k.2 == by_q && k.3 == 0 && k.4 == 0)
-                .map(|(_, b)| b)
-        } else {
-            None
-        };
-        let owned_src: Vec<u8>;
-        let src_buf: &[u8] = if let Some(b) = reused
-            && outline_groups.len() == 1
-        {
-            b.as_slice()
-        } else {
-            let Some(mut b) = alloc_zero_vec(buf_len) else {
-                return false;
-            };
-            for &i in &idxs {
-                let d = &cached[i];
-                let m = if has_bord {
-                    d.outline.as_ref()
-                } else {
-                    Some(&d.fill)
-                };
-                if let Some(m) = m {
-                    composite_glyph_mask(&mut b, wu, hu, x0, y0, m, d.ix, d.iy);
-                }
-            }
-            owned_src = b;
-            owned_src.as_slice()
-        };
-        let Some(mut buf) = alloc_zero_vec(buf_len) else {
-            return false;
-        };
-        let hi = h as i32;
-        let wi = w as i32;
-        for row in 0..hi {
-            let sr = row - sy;
-            if sr < 0 || sr >= hi {
-                continue;
-            }
-            let src_row = sr as usize * wu;
-            let dst_row = row as usize * wu;
-            let (c_start, c_end) = (sx.max(0), (wi + sx).min(wi));
-            if c_end > c_start {
-                let len = (c_end - c_start) as usize;
-                let sc = (c_start - sx) as usize;
-                let dc = c_start as usize;
-                buf[dst_row + dc..dst_row + dc + len]
-                    .copy_from_slice(&src_buf[src_row + sc..src_row + sc + len]);
-            }
-        }
-        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Shadow, ev, cfg);
-    }
-
-    // 2. Outline layers (1) with fill coverage subtraction.
-    for (okey, mut buf) in rendered_outlines {
-        let color = okey.0;
-        if (color & 0xFF) >= 0xFF {
-            continue;
-        }
-        if let Some(fill_all_data) = fill_all_buf.as_deref() {
-            for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
-                *oa = oa.saturating_sub(fa);
-            }
-        }
-        if buf.iter().any(|&a| a > 0) {
-            finalize_and_emit(
-                out,
-                x0,
-                y0,
-                w,
-                h,
-                buf,
-                color,
-                ImageKind::Outline,
-                ev,
-                cfg,
-            );
-        }
-    }
-
-    // 3. Character fill layers (0).
-    let reuse_fill_all =
-        fill_all_buf.is_some() && fill_groups.len() == 1 && sweep_groups.is_empty();
-    if reuse_fill_all {
-        let ((color, _, _), _idxs) = fill_groups.pop_first().unwrap();
-        let buf = fill_all_buf.take().unwrap();
-        finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
-    } else {
-        for ((color, _, _), idxs) in fill_groups {
-            if (color & 0xFF) >= 0xFF {
-                continue;
-            }
-            let Some(mut buf) = alloc_zero_vec(buf_len) else {
-                return false;
-            };
-            for &i in &idxs {
-                let d = &cached[i];
-                composite_glyph_mask(&mut buf, wu, hu, x0, y0, &d.fill, d.ix, d.iy);
-            }
-            finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
-        }
-    }
-
-    // 4. Partially swept karaoke (\kf/\K) dual-color Character fills.
-    for item in sweep_groups {
+fn emit_cached_sweeps(
+    layout: &GlyphCacheLayout,
+    ev: &PositionedEvent,
+    cfg: &RenderConfig,
+    out: &mut Vec<RenderedImage>,
+) -> bool {
+    let x0 = layout.x0;
+    let y0 = layout.y0;
+    let w = layout.w;
+    let h = layout.h;
+    for item in &layout.sweep_groups {
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
         for &i in &item.glyphs {
-            let d = &cached[i];
+            let d = &layout.cached[i];
             if d.fill.w == 0 || d.fill.h == 0 {
                 continue;
             }
@@ -941,7 +884,7 @@ fn rasterize_event_glyph_cached(
             return false;
         };
         for &i in &item.glyphs {
-            let d = &cached[i];
+            let d = &layout.cached[i];
             composite_glyph_mask(&mut base, swu, shu, sx0, sy0, &d.fill, d.ix, d.iy);
         }
         let Some(mut lit) = alloc_zero_vec(base.len()) else {
@@ -964,62 +907,220 @@ fn rasterize_event_glyph_cached(
                 unlit[idx] = a.saturating_sub(lit[idx]);
             }
         }
-        finalize_and_emit(out, sx0, sy0, sw, sh, unlit, item.secondary, ImageKind::Character, ev, cfg);
-        finalize_and_emit(out, sx0, sy0, sw, sh, lit, item.primary, ImageKind::Character, ev, cfg);
+        finalize_and_emit(
+            out,
+            sx0,
+            sy0,
+            sw,
+            sh,
+            unlit,
+            item.secondary,
+            ImageKind::Character,
+            ev,
+            cfg,
+        );
+        finalize_and_emit(
+            out,
+            sx0,
+            sy0,
+            sw,
+            sh,
+            lit,
+            item.primary,
+            ImageKind::Character,
+            ev,
+            cfg,
+        );
     }
     true
 }
 
-fn rasterize_event(
+fn rasterize_event_glyph_cached(
     lib: &Library,
     ev: &PositionedEvent,
     embedded: &[EmbeddedFont],
     cfg: &RenderConfig,
-    mut outline_cache: Option<&mut OutlineCache>,
-    glyph_cache: Option<&mut GlyphBitmapCache>,
+    outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: &mut GlyphBitmapCache,
     out: &mut Vec<RenderedImage>,
-) {
-    if !ev.line_boxes.is_empty() {
-        rasterize_line_boxes(&ev.line_boxes, ev, cfg, out);
-    }
-    if ev.glyphs.is_empty() && ev.drawings.is_empty() {
-        return;
-    }
-    if can_use_glyph_cache(ev)
-        && let Some(gcache) = glyph_cache
+) -> bool {
+    let layout = match build_glyph_cache_layout(lib, ev, embedded, cfg, outline_cache, glyph_cache)
     {
-        let before = out.len();
-        if rasterize_event_glyph_cached(
-            lib,
-            ev,
-            embedded,
-            cfg,
-            outline_cache.as_deref_mut(),
-            gcache,
-            out,
-        ) {
-            return;
-        }
-        out.truncate(before);
+        GlyphCacheBuild::Ready(layout) => layout,
+        GlyphCacheBuild::Empty => return true,
+        GlyphCacheBuild::Failed => return false,
+    };
+    let x0 = layout.x0;
+    let y0 = layout.y0;
+    let w = layout.w;
+    let h = layout.h;
+    let wu = w as usize;
+    let buf_len = layout.len();
+
+    let mut fill_all_buf: Option<Vec<u8>> = if layout.outline_groups.is_empty() {
+        None
+    } else {
+        let Some(buf) = layout.compose(&layout.fill_all_indices, false) else {
+            return false;
+        };
+        Some(buf)
+    };
+
+    let mut rendered_outlines: BTreeMap<OutlineKey, Vec<u8>> = BTreeMap::new();
+    for (okey, idxs) in &layout.outline_groups {
+        let Some(buf) = layout.compose(idxs, true) else {
+            return false;
+        };
+        rendered_outlines.insert(*okey, buf);
     }
 
-    type OutlineKey = (u32, i32, i32, i32, i32);
-    type ShadowKey = (u32, i32, i32, i32, i32, i32, i32);
-    type FillKey = (u32, i32, i32);
+    // 1. Shadow layers (2), reusing a single matching outline mask when possible.
+    for ((color, sx_q, sy_q, bx_q, by_q, _be, _blur_q), (idxs, has_bord)) in &layout.shadow_groups {
+        let sx = (*sx_q as f32 / 64.0).round() as i32;
+        let sy = (*sy_q as f32 / 64.0).round() as i32;
+        let reused = if *has_bord {
+            rendered_outlines
+                .iter()
+                .find(|(k, _)| k.1 == *bx_q && k.2 == *by_q && k.3 == 0 && k.4 == 0)
+                .map(|(_, b)| b)
+        } else {
+            None
+        };
+        let owned_src: Vec<u8>;
+        let src_buf: &[u8] = if let Some(b) = reused
+            && layout.outline_groups.len() == 1
+        {
+            b.as_slice()
+        } else {
+            let Some(b) = layout.compose(idxs, *has_bord) else {
+                return false;
+            };
+            owned_src = b;
+            owned_src.as_slice()
+        };
+        let Some(mut buf) = alloc_zero_vec(buf_len) else {
+            return false;
+        };
+        let hi = h as i32;
+        let wi = w as i32;
+        for row in 0..hi {
+            let sr = row - sy;
+            if sr < 0 || sr >= hi {
+                continue;
+            }
+            let src_row = sr as usize * wu;
+            let dst_row = row as usize * wu;
+            let (c_start, c_end) = (sx.max(0), (wi + sx).min(wi));
+            if c_end > c_start {
+                let len = (c_end - c_start) as usize;
+                let sc = (c_start - sx) as usize;
+                let dc = c_start as usize;
+                buf[dst_row + dc..dst_row + dc + len]
+                    .copy_from_slice(&src_buf[src_row + sc..src_row + sc + len]);
+            }
+        }
+        finalize_and_emit(out, x0, y0, w, h, buf, *color, ImageKind::Shadow, ev, cfg);
+    }
+
+    // 2. Outline layers (1) with fill coverage subtraction.
+    for (okey, mut buf) in rendered_outlines {
+        let color = okey.0;
+        if (color & 0xFF) >= 0xFF {
+            continue;
+        }
+        if let Some(fill_all_data) = fill_all_buf.as_deref() {
+            for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
+                *oa = oa.saturating_sub(fa);
+            }
+        }
+        if buf.iter().any(|&a| a > 0) {
+            finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Outline, ev, cfg);
+        }
+    }
+
+    // 3. Character fill layers (0).
+    let reuse_fill_all =
+        fill_all_buf.is_some() && layout.fill_groups.len() == 1 && layout.sweep_groups.is_empty();
+    if reuse_fill_all {
+        let ((color, _, _), _idxs) = layout.fill_groups.iter().next().expect("one fill group");
+        let buf = fill_all_buf.take().expect("fill_all mask");
+        finalize_and_emit(
+            out,
+            x0,
+            y0,
+            w,
+            h,
+            buf,
+            *color,
+            ImageKind::Character,
+            ev,
+            cfg,
+        );
+    } else {
+        for ((color, _, _), idxs) in &layout.fill_groups {
+            if (color & 0xFF) >= 0xFF {
+                continue;
+            }
+            let Some(buf) = layout.compose(idxs, false) else {
+                return false;
+            };
+            finalize_and_emit(
+                out,
+                x0,
+                y0,
+                w,
+                h,
+                buf,
+                *color,
+                ImageKind::Character,
+                ev,
+                cfg,
+            );
+        }
+    }
+
+    // 4. Partially swept karaoke (\kf/\K) dual-color Character fills.
+    emit_cached_sweeps(&layout, ev, cfg, out)
+}
+
+type OutlineKey = (u32, i32, i32, i32, i32);
+type ShadowKey = (u32, i32, i32, i32, i32, i32, i32);
+type FillKey = (u32, i32, i32);
+
+struct SweepItem {
+    path: BezPath,
+    primary: u32,
+    secondary: u32,
+    split_x: f32,
+    rtl: bool,
+    be: i32,
+    blur_q: i32,
+}
+
+struct EventGeometry {
+    fill_all: BezPath,
+    fill_groups: BTreeMap<FillKey, BezPath>,
+    outline_groups: BTreeMap<OutlineKey, BezPath>,
+    shadow_groups: BTreeMap<ShadowKey, (BezPath, bool)>,
+    sweep_items: Vec<SweepItem>,
+    max_bord_x: f32,
+    max_bord_y: f32,
+    max_shad_x: f32,
+    max_shad_y: f32,
+    max_blur: f32,
+    max_be: i32,
+}
+
+fn collect_event_geometry(
+    lib: &Library,
+    ev: &PositionedEvent,
+    embedded: &[EmbeddedFont],
+    mut outline_cache: Option<&mut OutlineCache>,
+) -> EventGeometry {
     let mut fill_all = BezPath::new();
     let mut fill_groups: BTreeMap<FillKey, BezPath> = BTreeMap::new();
     let mut outline_groups: BTreeMap<OutlineKey, BezPath> = BTreeMap::new();
     let mut shadow_groups: BTreeMap<ShadowKey, (BezPath, bool)> = BTreeMap::new();
-
-    struct SweepItem {
-        path: BezPath,
-        primary: u32,
-        secondary: u32,
-        split_x: f32,
-        rtl: bool,
-        be: i32,
-        blur_q: i32,
-    }
     let mut sweep_items: Vec<SweepItem> = Vec::new();
 
     let mut max_bord_x = 0.0f32;
@@ -1028,7 +1129,6 @@ fn rasterize_event(
     let mut max_shad_y = 0.0f32;
     let mut max_blur = 0.0f32;
     let mut max_be = 0i32;
-
     let mut push_geom = |g_path: &BezPath,
                          fill_color: u32,
                          secondary_color: u32,
@@ -1108,10 +1208,7 @@ fn rasterize_event(
                 .extend(g_path.elements().iter().copied());
         }
 
-        if border_style == 1
-            && (shad_x != 0.0 || shad_y != 0.0)
-            && (shadow_color & 0xFF) < 0xFF
-        {
+        if border_style == 1 && (shad_x != 0.0 || shad_y != 0.0) && (shadow_color & 0xFF) < 0xFF {
             max_shad_x = max_shad_x.max(shad_x.abs());
             max_shad_y = max_shad_y.max(shad_y.abs());
             let key = (
@@ -1131,8 +1228,7 @@ fn rasterize_event(
     };
 
     for g in &ev.glyphs {
-        let Some(g_path) =
-            load_glyph_outline(lib, embedded, g, outline_cache.as_deref_mut())
+        let Some(g_path) = load_glyph_outline(lib, embedded, g, outline_cache.as_deref_mut())
         else {
             continue;
         };
@@ -1229,6 +1325,68 @@ fn rasterize_event(
             0.0,
         );
     }
+
+    EventGeometry {
+        fill_all,
+        fill_groups,
+        outline_groups,
+        shadow_groups,
+        sweep_items,
+        max_bord_x,
+        max_bord_y,
+        max_shad_x,
+        max_shad_y,
+        max_blur,
+        max_be,
+    }
+}
+
+fn rasterize_event(
+    lib: &Library,
+    ev: &PositionedEvent,
+    embedded: &[EmbeddedFont],
+    cfg: &RenderConfig,
+    mut outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: Option<&mut GlyphBitmapCache>,
+    out: &mut Vec<RenderedImage>,
+) {
+    if !ev.line_boxes.is_empty() {
+        rasterize_line_boxes(&ev.line_boxes, ev, cfg, out);
+    }
+    if ev.glyphs.is_empty() && ev.drawings.is_empty() {
+        return;
+    }
+    if can_use_glyph_cache(ev)
+        && let Some(gcache) = glyph_cache
+    {
+        let before = out.len();
+        if rasterize_event_glyph_cached(
+            lib,
+            ev,
+            embedded,
+            cfg,
+            outline_cache.as_deref_mut(),
+            gcache,
+            out,
+        ) {
+            return;
+        }
+        out.truncate(before);
+    }
+
+    let EventGeometry {
+        fill_all,
+        mut fill_groups,
+        outline_groups,
+        shadow_groups,
+        sweep_items,
+        max_bord_x,
+        max_bord_y,
+        max_shad_x,
+        max_shad_y,
+        max_blur,
+        max_be,
+    } = collect_event_geometry(lib, ev, embedded, outline_cache);
 
     let Some(fill_all_path) = kurbo_to_tiny_skia(&fill_all) else {
         return;
@@ -1363,18 +1521,7 @@ fn rasterize_event(
             }
         }
         if buf.iter().any(|&a| a > 0) {
-            finalize_and_emit(
-                out,
-                x0,
-                y0,
-                w,
-                h,
-                buf,
-                color,
-                ImageKind::Outline,
-                ev,
-                cfg,
-            );
+            finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Outline, ev, cfg);
         }
     }
 
@@ -1446,8 +1593,30 @@ fn rasterize_event(
                 unlit[idx] = a.saturating_sub(lit[idx]);
             }
         }
-        finalize_and_emit(out, x0, y0, w, h, unlit, item.secondary, ImageKind::Character, ev, cfg);
-        finalize_and_emit(out, x0, y0, w, h, lit, item.primary, ImageKind::Character, ev, cfg);
+        finalize_and_emit(
+            out,
+            x0,
+            y0,
+            w,
+            h,
+            unlit,
+            item.secondary,
+            ImageKind::Character,
+            ev,
+            cfg,
+        );
+        finalize_and_emit(
+            out,
+            x0,
+            y0,
+            w,
+            h,
+            lit,
+            item.primary,
+            ImageKind::Character,
+            ev,
+            cfg,
+        );
     }
 }
 
@@ -1490,7 +1659,9 @@ fn kurbo_to_tiny_skia(bez: &BezPath) -> Option<tiny_skia::Path> {
         match *el {
             PathEl::MoveTo(p) => pb.move_to(p.x as f32, p.y as f32),
             PathEl::LineTo(p) => pb.line_to(p.x as f32, p.y as f32),
-            PathEl::QuadTo(p1, p2) => pb.quad_to(p1.x as f32, p1.y as f32, p2.x as f32, p2.y as f32),
+            PathEl::QuadTo(p1, p2) => {
+                pb.quad_to(p1.x as f32, p1.y as f32, p2.x as f32, p2.y as f32)
+            }
             PathEl::CurveTo(p1, p2, p3) => pb.cubic_to(
                 p1.x as f32,
                 p1.y as f32,

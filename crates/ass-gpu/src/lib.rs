@@ -37,12 +37,14 @@
 //! ```
 
 mod atlas;
+mod effect;
 
 use std::borrow::Cow;
 use std::fmt;
 
-use ass_core::RenderedImage;
+use ass_core::{GpuEffectLayer, GpuLayer, RenderedImage};
 use bytemuck::{Pod, Zeroable};
+use effect::EffectEngine;
 
 const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 
@@ -125,10 +127,31 @@ struct InstanceBuffer {
     capacity: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKey {
+    Page(usize),
+    Effect(usize),
+}
+
 struct Batch {
-    page: usize,
+    source: SourceKey,
     start: usize,
     count: u32,
+}
+
+enum LayerRef<'a> {
+    Image(&'a RenderedImage),
+    Effect(&'a GpuEffectLayer),
+}
+
+enum ActiveLayer<'a> {
+    Image {
+        layer: &'a RenderedImage,
+        atlas_slot: usize,
+    },
+    Effect {
+        layer: &'a GpuEffectLayer,
+    },
 }
 
 /// wgpu compositor for `ass-core` alpha layers.
@@ -139,6 +162,7 @@ pub struct GpuCompositor {
     sampler: wgpu::Sampler,
     pages: Vec<PageCache>,
     instance_buffer: Option<InstanceBuffer>,
+    effects: EffectEngine,
 }
 
 impl GpuCompositor {
@@ -264,6 +288,7 @@ impl GpuCompositor {
             sampler,
             pages: Vec::new(),
             instance_buffer: None,
+            effects: EffectEngine::new(device),
         })
     }
 
@@ -272,7 +297,7 @@ impl GpuCompositor {
         self.format
     }
 
-    /// Composite `layers` in order into a caller-provided target view.
+    /// Composite finalized `layers` in order into a caller-provided target view.
     ///
     /// Layers are drawn in slice order, matching `ass-core`'s
     /// shadow → outline → character ordering. Target pixels are premultiplied
@@ -289,6 +314,48 @@ impl GpuCompositor {
         layers: &[RenderedImage],
         clear: wgpu::Color,
     ) -> Result<(), GpuCompositeError> {
+        let refs: Vec<LayerRef<'_>> = layers.iter().map(LayerRef::Image).collect();
+        self.composite_refs_to_view(device, queue, target_view, width, height, &refs, clear)
+    }
+
+    /// Composite GPU-ready `layers` (images plus deferred blur/shadow effects) in order.
+    ///
+    /// `GpuLayer::Effect` layers are processed first by the blur/shadow compute
+    /// pipeline, then composited in global layer order with any `GpuLayer::Image`
+    /// layers. Target pixels are premultiplied RGBA/BGRA bytes in the same
+    /// gamma-encoded space as the CPU compositor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_frame_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        layers: &[GpuLayer],
+        clear: wgpu::Color,
+    ) -> Result<(), GpuCompositeError> {
+        let refs: Vec<LayerRef<'_>> = layers
+            .iter()
+            .map(|layer| match layer {
+                GpuLayer::Image(image) => LayerRef::Image(image),
+                GpuLayer::Effect(effect) => LayerRef::Effect(effect),
+            })
+            .collect();
+        self.composite_refs_to_view(device, queue, target_view, width, height, &refs, clear)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_refs_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        layers: &[LayerRef<'_>],
+        clear: wgpu::Color,
+    ) -> Result<(), GpuCompositeError> {
         if width == 0 || height == 0 {
             return Err(GpuCompositeError::InvalidTargetSize { width, height });
         }
@@ -301,53 +368,122 @@ impl GpuCompositor {
             });
         }
 
-        let mut active: Vec<(&RenderedImage, usize)> = Vec::new();
-        let mut sizes: Vec<(u32, u32)> = Vec::new();
+        let mut active: Vec<ActiveLayer<'_>> = Vec::new();
+        let mut image_sizes: Vec<(u32, u32)> = Vec::new();
+        let mut image_original_indices: Vec<usize> = Vec::new();
         for (index, layer) in layers.iter().enumerate() {
-            if layer.w == 0 || layer.h == 0 {
-                continue;
-            }
-            if layer.stride < layer.w as usize {
-                return Err(GpuCompositeError::InvalidLayer {
-                    index,
-                    reason: "stride is smaller than width",
-                });
-            }
-            let needed = layer.stride.checked_mul(layer.h as usize).ok_or(
-                GpuCompositeError::InvalidLayer {
-                    index,
-                    reason: "alpha buffer size overflows",
-                },
-            )?;
-            if layer.alpha.len() < needed {
-                return Err(GpuCompositeError::InvalidLayer {
-                    index,
-                    reason: "alpha buffer is shorter than stride * height",
-                });
-            }
+            match layer {
+                LayerRef::Image(image) => {
+                    if image.w == 0 || image.h == 0 {
+                        continue;
+                    }
+                    if image.stride < image.w as usize {
+                        return Err(GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "stride is smaller than width",
+                        });
+                    }
+                    let needed = image.stride.checked_mul(image.h as usize).ok_or(
+                        GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "alpha buffer size overflows",
+                        },
+                    )?;
+                    if image.alpha.len() < needed {
+                        return Err(GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "alpha buffer is shorter than stride * height",
+                        });
+                    }
 
-            let x0 = layer.x as i64;
-            let y0 = layer.y as i64;
-            let x1 = x0 + layer.w as i64;
-            let y1 = y0 + layer.h as i64;
-            if x1 <= 0 || y1 <= 0 || x0 >= width as i64 || y0 >= height as i64 {
-                continue;
+                    let x0 = image.x as i64;
+                    let y0 = image.y as i64;
+                    let x1 = x0 + image.w as i64;
+                    let y1 = y0 + image.h as i64;
+                    if x1 <= 0 || y1 <= 0 || x0 >= width as i64 || y0 >= height as i64 {
+                        continue;
+                    }
+                    if (image.color & 0xFF) >= 0xFF {
+                        continue;
+                    }
+                    let atlas_slot = image_sizes.len();
+                    image_sizes.push((image.w, image.h));
+                    image_original_indices.push(index);
+                    active.push(ActiveLayer::Image {
+                        layer: image,
+                        atlas_slot,
+                    });
+                }
+                LayerRef::Effect(effect) => {
+                    if effect.w == 0 || effect.h == 0 {
+                        continue;
+                    }
+                    if effect.stride < effect.w as usize {
+                        return Err(GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "stride is smaller than width",
+                        });
+                    }
+                    let needed = effect.stride.checked_mul(effect.h as usize).ok_or(
+                        GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "alpha buffer size overflows",
+                        },
+                    )?;
+                    if effect.alpha.len() < needed {
+                        return Err(GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "alpha buffer is shorter than stride * height",
+                        });
+                    }
+                    if effect
+                        .cutout
+                        .as_ref()
+                        .is_some_and(|cutout| cutout.len() < needed)
+                    {
+                        return Err(GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "cutout buffer is shorter than stride * height",
+                        });
+                    }
+                    if effect.clip.as_ref().is_some_and(|clip| clip.len() < needed) {
+                        return Err(GpuCompositeError::InvalidLayer {
+                            index,
+                            reason: "clip buffer is shorter than stride * height",
+                        });
+                    }
+
+                    let x0 = effect.x as i64;
+                    let y0 = effect.y as i64;
+                    let x1 = x0 + effect.w as i64;
+                    let y1 = y0 + effect.h as i64;
+                    if x1 <= 0 || y1 <= 0 || x0 >= width as i64 || y0 >= height as i64 {
+                        continue;
+                    }
+                    if (effect.color & 0xFF) >= 0xFF {
+                        continue;
+                    }
+                    if effect.w > max_dimension || effect.h > max_dimension {
+                        return Err(GpuCompositeError::LayerTooLarge {
+                            index,
+                            width: effect.w,
+                            height: effect.h,
+                            max_dimension,
+                        });
+                    }
+                    active.push(ActiveLayer::Effect { layer: effect });
+                }
             }
-            if (layer.color & 0xFF) >= 0xFF {
-                continue;
-            }
-            active.push((layer, index));
-            sizes.push((layer.w, layer.h));
         }
 
-        let plan = atlas::pack_layers(&sizes, max_dimension).map_err(|err| match err {
+        let plan = atlas::pack_layers(&image_sizes, max_dimension).map_err(|err| match err {
             atlas::PackError::LayerTooLarge {
                 index,
                 width,
                 height,
                 max_dimension,
             } => GpuCompositeError::LayerTooLarge {
-                index: active[index].1,
+                index: image_original_indices[index],
                 width,
                 height,
                 max_dimension,
@@ -375,71 +511,125 @@ impl GpuCompositor {
             }
         }
 
-        for ((layer, _), placement) in active.iter().zip(&plan.placements) {
-            let page = &self.pages[placement.page];
-            write_layer_alpha(queue, &page.texture, placement, layer);
+        for item in &active {
+            if let ActiveLayer::Image { layer, atlas_slot } = item {
+                let placement = &plan.placements[*atlas_slot];
+                let page = &self.pages[placement.page];
+                write_layer_alpha(queue, &page.texture, placement, layer);
+            }
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ass-gpu-composite-encoder"),
+        });
+        let mut effect_outputs: Vec<effect::EffectOutput> = Vec::new();
+        for item in &active {
+            if let ActiveLayer::Effect { layer } = item {
+                let output = self.effects.process(
+                    device,
+                    queue,
+                    &mut encoder,
+                    &self.bind_group_layout,
+                    &self.sampler,
+                    layer,
+                );
+                effect_outputs.push(output);
+            }
         }
 
         let mut instances = Vec::with_capacity(active.len());
         let mut batches = Vec::new();
-        let mut current_page: Option<usize> = None;
+        let mut current_source: Option<SourceKey> = None;
         let mut batch_start = 0usize;
+        let mut effect_slot = 0usize;
 
-        for ((layer, _), placement) in active.iter().zip(&plan.placements) {
-            if current_page != Some(placement.page) {
-                if let Some(prev) = current_page {
+        for item in &active {
+            let (source, instance) = match item {
+                ActiveLayer::Image { layer, atlas_slot } => {
+                    let placement = &plan.placements[*atlas_slot];
+                    let page_plan = &plan.pages[placement.page];
+                    let layer_x0 = layer.x as i64;
+                    let layer_y0 = layer.y as i64;
+                    let visible_x0 = layer_x0.max(0);
+                    let visible_y0 = layer_y0.max(0);
+                    let visible_x1 = (layer_x0 + layer.w as i64).min(width as i64);
+                    let visible_y1 = (layer_y0 + layer.h as i64).min(height as i64);
+                    let vis_w = (visible_x1 - visible_x0) as u32;
+                    let vis_h = (visible_y1 - visible_y0) as u32;
+                    let local_x0 = (visible_x0 - layer_x0) as u32;
+                    let local_y0 = (visible_y0 - layer_y0) as u32;
+
+                    let ndc_x0 = (visible_x0 as f32 / width as f32) * 2.0 - 1.0;
+                    let ndc_y0 = 1.0 - (visible_y0 as f32 / height as f32) * 2.0;
+                    let ndc_x1 = (visible_x1 as f32 / width as f32) * 2.0 - 1.0;
+                    let ndc_y1 = 1.0 - (visible_y1 as f32 / height as f32) * 2.0;
+
+                    let u0 = (placement.x + local_x0) as f32 / page_plan.width as f32;
+                    let v0 = (placement.y + local_y0) as f32 / page_plan.height as f32;
+                    let u1 = (placement.x + local_x0 + vis_w) as f32 / page_plan.width as f32;
+                    let v1 = (placement.y + local_y0 + vis_h) as f32 / page_plan.height as f32;
+                    (
+                        SourceKey::Page(placement.page),
+                        Instance {
+                            rect: [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
+                            uv: [u0, v0, u1, v1],
+                            color: color_components(layer.color),
+                        },
+                    )
+                }
+                ActiveLayer::Effect { layer } => {
+                    let effect_index = effect_slot;
+                    effect_slot += 1;
+                    let layer_x0 = layer.x as i64;
+                    let layer_y0 = layer.y as i64;
+                    let visible_x0 = layer_x0.max(0);
+                    let visible_y0 = layer_y0.max(0);
+                    let visible_x1 = (layer_x0 + layer.w as i64).min(width as i64);
+                    let visible_y1 = (layer_y0 + layer.h as i64).min(height as i64);
+                    let vis_w = (visible_x1 - visible_x0) as u32;
+                    let vis_h = (visible_y1 - visible_y0) as u32;
+                    let local_x0 = (visible_x0 - layer_x0) as u32;
+                    let local_y0 = (visible_y0 - layer_y0) as u32;
+
+                    let ndc_x0 = (visible_x0 as f32 / width as f32) * 2.0 - 1.0;
+                    let ndc_y0 = 1.0 - (visible_y0 as f32 / height as f32) * 2.0;
+                    let ndc_x1 = (visible_x1 as f32 / width as f32) * 2.0 - 1.0;
+                    let ndc_y1 = 1.0 - (visible_y1 as f32 / height as f32) * 2.0;
+
+                    let u0 = local_x0 as f32 / layer.w as f32;
+                    let v0 = local_y0 as f32 / layer.h as f32;
+                    let u1 = (local_x0 + vis_w) as f32 / layer.w as f32;
+                    let v1 = (local_y0 + vis_h) as f32 / layer.h as f32;
+                    (
+                        SourceKey::Effect(effect_index),
+                        Instance {
+                            rect: [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
+                            uv: [u0, v0, u1, v1],
+                            color: color_components(layer.color),
+                        },
+                    )
+                }
+            };
+            if current_source != Some(source) {
+                if let Some(prev) = current_source {
                     batches.push(Batch {
-                        page: prev,
+                        source: prev,
                         start: batch_start,
                         count: (instances.len() - batch_start) as u32,
                     });
                 }
-                current_page = Some(placement.page);
+                current_source = Some(source);
                 batch_start = instances.len();
             }
-
-            let page_plan = &plan.pages[placement.page];
-            let layer_x0 = layer.x as i64;
-            let layer_y0 = layer.y as i64;
-            let visible_x0 = layer_x0.max(0);
-            let visible_y0 = layer_y0.max(0);
-            let visible_x1 = (layer_x0 + layer.w as i64).min(width as i64);
-            let visible_y1 = (layer_y0 + layer.h as i64).min(height as i64);
-            let vis_w = (visible_x1 - visible_x0) as u32;
-            let vis_h = (visible_y1 - visible_y0) as u32;
-            let local_x0 = (visible_x0 - layer_x0) as u32;
-            let local_y0 = (visible_y0 - layer_y0) as u32;
-
-            let ndc_x0 = (visible_x0 as f32 / width as f32) * 2.0 - 1.0;
-            let ndc_y0 = 1.0 - (visible_y0 as f32 / height as f32) * 2.0;
-            let ndc_x1 = (visible_x1 as f32 / width as f32) * 2.0 - 1.0;
-            let ndc_y1 = 1.0 - (visible_y1 as f32 / height as f32) * 2.0;
-
-            let u0 = (placement.x + local_x0) as f32 / page_plan.width as f32;
-            let v0 = (placement.y + local_y0) as f32 / page_plan.height as f32;
-            let u1 = (placement.x + local_x0 + vis_w) as f32 / page_plan.width as f32;
-            let v1 = (placement.y + local_y0 + vis_h) as f32 / page_plan.height as f32;
-
-            let r = ((layer.color >> 24) & 0xFF) as f32 / 255.0;
-            let g = ((layer.color >> 16) & 0xFF) as f32 / 255.0;
-            let b = ((layer.color >> 8) & 0xFF) as f32 / 255.0;
-            let a = (255 - (layer.color & 0xFF)) as f32 / 255.0;
-
-            instances.push(Instance {
-                rect: [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
-                uv: [u0, v0, u1, v1],
-                color: [r, g, b, a],
-            });
+            instances.push(instance);
         }
-
-        if let Some(prev) = current_page {
+        if let Some(prev) = current_source {
             batches.push(Batch {
-                page: prev,
+                source: prev,
                 start: batch_start,
                 count: (instances.len() - batch_start) as u32,
             });
         }
-
         if !instances.is_empty() {
             let bytes: &[u8] = bytemuck::cast_slice(&instances);
             let needed = bytes.len() as u64;
@@ -468,9 +658,6 @@ impl GpuCompositor {
             queue.write_buffer(buffer, 0, bytes);
         }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ass-gpu-composite-encoder"),
-        });
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ass-gpu-composite-pass"),
@@ -498,8 +685,13 @@ impl GpuCompositor {
                     .buffer;
                 let instance_size = std::mem::size_of::<Instance>() as u64;
                 for batch in &batches {
-                    let page = &self.pages[batch.page];
-                    render_pass.set_bind_group(0, &page.bind_group, &[]);
+                    let bind_group = match batch.source {
+                        SourceKey::Page(page_index) => &self.pages[page_index].bind_group,
+                        SourceKey::Effect(effect_index) => {
+                            &effect_outputs[effect_index].composite_bind_group
+                        }
+                    };
+                    render_pass.set_bind_group(0, bind_group, &[]);
                     let start = batch.start as u64 * instance_size;
                     let end = (batch.start + batch.count as usize) as u64 * instance_size;
                     render_pass.set_vertex_buffer(0, buffer.slice(start..end));
@@ -511,7 +703,7 @@ impl GpuCompositor {
         Ok(())
     }
 
-    /// Composite `layers` into a newly allocated texture with export usages.
+    /// Composite finalized `layers` into a newly allocated texture with export usages.
     ///
     /// The returned texture has `RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING`
     /// usage and uses [`Self::format`]. It can be sampled directly by a native
@@ -526,34 +718,8 @@ impl GpuCompositor {
         layers: &[RenderedImage],
         clear: wgpu::Color,
     ) -> Result<wgpu::Texture, GpuCompositeError> {
-        if width == 0 || height == 0 {
-            return Err(GpuCompositeError::InvalidTargetSize { width, height });
-        }
-        let max_dimension = device.limits().max_texture_dimension_2d;
-        if width > max_dimension || height > max_dimension {
-            return Err(GpuCompositeError::TargetTooLarge {
-                width,
-                height,
-                max_dimension,
-            });
-        }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ass-gpu-output"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
-        });
+        validate_target(device, width, height)?;
+        let texture = allocate_output_texture(device, width, height, self.format);
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("ass-gpu-output-view"),
             dimension: Some(wgpu::TextureViewDimension::D2),
@@ -562,6 +728,80 @@ impl GpuCompositor {
         self.composite_to_view(device, queue, &view, width, height, layers, clear)?;
         Ok(texture)
     }
+
+    /// Composite GPU-ready `layers` into a newly allocated export texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_to_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        layers: &[GpuLayer],
+        clear: wgpu::Color,
+    ) -> Result<wgpu::Texture, GpuCompositeError> {
+        validate_target(device, width, height)?;
+        let texture = allocate_output_texture(device, width, height, self.format);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ass-gpu-output-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        self.composite_frame_to_view(device, queue, &view, width, height, layers, clear)?;
+        Ok(texture)
+    }
+}
+
+fn color_components(color: u32) -> [f32; 4] {
+    let r = ((color >> 24) & 0xFF) as f32 / 255.0;
+    let g = ((color >> 16) & 0xFF) as f32 / 255.0;
+    let b = ((color >> 8) & 0xFF) as f32 / 255.0;
+    let a = (255 - (color & 0xFF)) as f32 / 255.0;
+    [r, g, b, a]
+}
+
+fn validate_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> Result<(), GpuCompositeError> {
+    if width == 0 || height == 0 {
+        return Err(GpuCompositeError::InvalidTargetSize { width, height });
+    }
+    let max_dimension = device.limits().max_texture_dimension_2d;
+    if width > max_dimension || height > max_dimension {
+        return Err(GpuCompositeError::TargetTooLarge {
+            width,
+            height,
+            max_dimension,
+        });
+    }
+    Ok(())
+}
+
+fn allocate_output_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ass-gpu-output"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    })
 }
 
 fn create_page(

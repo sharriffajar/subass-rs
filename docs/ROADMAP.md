@@ -26,16 +26,18 @@ Legenda:
 - [x] **#8 Fuzzing** — target `fuzz_render` dan `fuzz_capi` di samping `fuzz_parse`; kampanye berbatas 180 s / 180 s / 60 s tanpa crash/OOM.
 - [x] **#9 Profiling & optimasi** — profiling jalur cached, fusi konversi u8→f32 pada pass horizontal pertama box blur (bit-identical), benchmark cached + `--no-cache` BASE tercatat.
 
-### GPU compositing & ekspor tekstur (lanjutan pasca-`v0.1.0`)
+### GPU compositing, ekspor tekstur, & pipeline efek (lanjutan pasca-`v0.1.0`)
 
 - [x] **Crate opsional `ass-gpu`** — komposisi layer `RenderedImage` dengan `wgpu` 31 ke `wgpu::TextureView`/`wgpu::Texture` (`Rgba8Unorm`/`Bgra8Unorm`), premultiplied alpha, atlas `R8Unorm` multi-page, cache halaman + instance buffer, validasi input. Tidak masuk dependency graph `ass-capi`/`libass.so.9`.
-- [x] **Verifikasi GPU** — 5 unit test atlas + 5 integration test GPU (parity vs referensi CPU; max delta ≤ 2 byte, fixture `01_dialogue_latin.ass` max delta 1) + 1 doctest; lulus di Vulkan Tesla T4 (Colab) dan GL llvmpipe lokal.
+- [x] **Milestone 2 pipeline efek GPU** — `ass-core` menerbitkan `GpuLayer::{Image,Effect}` dengan mask mentah CPU + metadata `GpuEffectLayer` (blur `\be`/`\blur`, offset shadow, cutout outline, clip, opacity) melalui `Renderer::render_gpu_frame`, memakai `collect_event_geometry` bersama serta jalur cached glyph agar anti-aliasing tetap setara CPU. `ass-gpu` menjalankan pass `\be` binomial, Gaussian/box blur, shadow shift, cutout, clip, dan opacity di `blur.wgsl`/`finalize.wgsl` (intermediate `Rgba16Float` ping-pong), lalu kompositing premultiplied. Line box (`BorderStyle = 3`) dan karaoke sweep sebagian dengan blur masih difinalisasi di CPU.
+- [x] **Verifikasi GPU** — 6 unit test + 10 integration test GPU (parity kompositing + 7 fixture efek vs referensi CPU, max delta ≤ 2 byte; fixture blur-only/shadow max delta 1; test sintetis `\be`/Gaussian/box/shadow offset/cutout/clip/opacity dan validasi buffer) + 1 doctest; lulus di Vulkan Tesla T4 (Colab) dan GL llvmpipe lokal.
 - [x] **Baseline benchmark T4 release** — composite + wait (median): dialogue 1080p `0.157 ms` (referensi CPU `3.008 ms`), heavy 1080p `0.320 ms` (`10.182 ms`), dialogue 4K `0.354 ms` (`13.002 ms`), heavy 4K `0.860 ms` (`41.542 ms`). Referensi CPU adalah kompositor premultiplied naif, bukan total waktu render.
+- [x] **Benchmark efek T4 release (`effect_bench`)** — uncached end-to-end (CPU frame + kompositor premultiplied naif vs GPU `render_gpu_frame` + pipeline efek + kompositing + wait, median): blur 1080p `9.43 → 5.60 ms`, shadow 1080p `14.02 → 8.46 ms`, heavy 1080p `16.55 → 5.48 ms`, layered 1080p `26.30 → 11.42 ms`, heavy 4K `57.63 → 9.35 ms`; max delta paritas ≤ 2 byte.
 
 ### Verifikasi yang sudah lulus
 
 - [x] **Parity** — 139/139 baris lulus: dialogue min `SSIM_RGB 0.9738`, `bbox_delta_px <= 1`; typesetting min `SSIM_RGB 0.9573`, `bbox_delta_px <= 2`.
-- [x] **Tests** — `ass-core` 40, `ass-capi` 6, `ass-gpu` 5 unit + 5 integration + 1 doctest, `abi_layout` 1; clippy `-D warnings` bersih.
+- [x] **Tests** — `ass-core` 40, `ass-capi` 6, `ass-gpu` 6 unit + 10 integration + 1 doctest, `abi_layout` 1; clippy `-D warnings` bersih.
 - [x] **Benchmark cached** — target median + p95 lulus (1080p dialogue dynamic `0.560 ms`, heavy typesetting `3.181 ms`, static `0.001 ms`; 4K `1.705 ms`, `7.512 ms`).
 - [x] **Pure Rust & supply chain** — tanpa `DT_NEEDED`/simbol FreeType, HarfBuzz, FriBidi, Fontconfig; `SONAME libass.so.9`; `dlopen_probe`, smoke test `mpv`/`ffmpeg`, `cargo audit`, dan `cargo deny check` lulus.
 - [x] **Fuzz berbatas** — `fuzz_render` 5.095 eksekusi / 181 s, `fuzz_capi` 3.761 / 181 s, `fuzz_parse` 22.911 / 61 s; nol crash/OOM.
@@ -44,7 +46,7 @@ Legenda:
 
 ### Performa & arsitektur render
 
-- [ ] GPU vector rasterizer dan efek berat di GPU (`vello` atau compute shader): fill/stroke/blur/shadow/clip/transform masih di CPU; `ass-gpu` saat ini hanya komposisi layer + ekspor tekstur.
+- [ ] GPU vector rasterizer penuh (`vello` atau compute shader): fill/stroke/geometri/transformasi dan split karaoke masih di CPU; efek `\be`/`\blur`, shadow, cutout outline, clip, dan opacity event sudah dipindah ke pipeline efek GPU `ass-gpu`.
 - [ ] Custom CPU scanline rasterizer.
 - [ ] Intrinsik SIMD manual (AVX2/NEON) dan/atau paralelisasi `rayon`.
 - [ ] Desain 4-tier LRU dan composite-frame cache multi-frame (saat ini cache LRU berbatas per komponen + cache 1 frame untuk `detect_change == 0`).

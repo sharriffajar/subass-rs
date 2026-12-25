@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 pub use fonts::{FontId, Library};
 pub use parser::{EventData, ParsedTrack, ScriptInfo, StyleData, TrackPriv};
+pub use raster::gpu::{GpuEffectLayer, GpuLayer};
 
 /// Configuration for creating a [`Library`] font store.
 #[derive(Debug, Clone)]
@@ -240,11 +241,90 @@ impl Renderer {
             self.last_images = images;
             self.caches.last_digest = digest;
         } else {
-            self.last_images =
-                raster::rasterize_frame(lib, &layout_frame, &track.fonts, &self.cfg);
+            self.last_images = raster::rasterize_frame(lib, &layout_frame, &track.fonts, &self.cfg);
             self.caches.last_digest = None;
         }
         (&self.last_images, ChangeKind::Content)
+    }
+
+    /// Lay out and rasterize the current frame into GPU-ready layers.
+    ///
+    /// Events without blur/shadow reuse the regular glyph/event caches and yield
+    /// [`GpuLayer::Image`] layers. Events with `\be`, `\blur`, or `\shad` yield
+    /// [`GpuLayer::Effect`] layers whose blur/shadow/clip/opacity are applied by
+    /// `ass-gpu`. Line boxes (BorderStyle = 3) and partially swept karaoke with blur
+    /// remain finalized on CPU.
+    pub fn render_gpu_frame(
+        &mut self,
+        lib: &Library,
+        track: &ParsedTrack,
+        now_ms: i64,
+    ) -> Vec<GpuLayer> {
+        self.caches.sync_generation(lib.font_generation);
+        let layout_frame = if self.cfg.cache_enabled {
+            layout::layout_frame_cached(lib, track, &self.cfg, now_ms, &mut self.caches.layouts)
+        } else {
+            layout::layout_frame(lib, track, &self.cfg, now_ms)
+        };
+        let mut layers = Vec::new();
+        for ev in &layout_frame.events {
+            if ev.opacity <= 0.0 {
+                continue;
+            }
+            if raster::gpu::event_has_gpu_effects(ev) {
+                let cache_enabled = self.cfg.cache_enabled;
+                raster::gpu::rasterize_event_gpu(
+                    lib,
+                    ev,
+                    &track.fonts,
+                    &self.cfg,
+                    if cache_enabled {
+                        Some(&mut self.caches.outlines)
+                    } else {
+                        None
+                    },
+                    if cache_enabled {
+                        Some(&mut self.caches.glyphs)
+                    } else {
+                        None
+                    },
+                    &mut layers,
+                );
+            } else if self.cfg.cache_enabled {
+                let ev_key = hash_positioned_event(lib.font_generation, &self.cfg, ev);
+                if let Some(cached) = self.caches.bitmaps.get(&ev_key) {
+                    layers.extend(cached.iter().cloned().map(GpuLayer::Image));
+                } else {
+                    let mut single = Vec::new();
+                    let caches = &mut self.caches;
+                    raster::rasterize_single_event(
+                        lib,
+                        ev,
+                        &track.fonts,
+                        &self.cfg,
+                        Some(&mut caches.outlines),
+                        Some(&mut caches.glyphs),
+                        &mut single,
+                    );
+                    let bytes: usize = single.iter().map(|i| i.alpha.len() + 64).sum();
+                    layers.extend(single.iter().cloned().map(GpuLayer::Image));
+                    self.caches.bitmaps.insert(ev_key, single, bytes);
+                }
+            } else {
+                let mut single = Vec::new();
+                raster::rasterize_single_event(
+                    lib,
+                    ev,
+                    &track.fonts,
+                    &self.cfg,
+                    None,
+                    None,
+                    &mut single,
+                );
+                layers.extend(single.into_iter().map(GpuLayer::Image));
+            }
+        }
+        layers
     }
 }
 
@@ -441,10 +521,9 @@ mod tests {
                     if out_a > 0.0 {
                         for (c, sc) in [sr, sg, sb].into_iter().enumerate() {
                             let dc = out[idx + c] as f32;
-                            out[idx + c] =
-                                ((sc * sa + dc * da * (1.0 - sa)) / out_a)
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8;
+                            out[idx + c] = ((sc * sa + dc * da * (1.0 - sa)) / out_a)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
                         }
                         out[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
                     }
@@ -548,7 +627,10 @@ mod tests {
         };
         let (uncached, uncached_glyph_bytes, uncached_layout_bytes) = run(false);
         let (cached, cached_glyph_bytes, cached_layout_bytes) = run(true);
-        assert_eq!(uncached_glyph_bytes, 0, "--no-cache must not populate caches");
+        assert_eq!(
+            uncached_glyph_bytes, 0,
+            "--no-cache must not populate caches"
+        );
         assert_eq!(
             uncached_layout_bytes, 0,
             "--no-cache must not populate layout cache"
