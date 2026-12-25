@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub use fonts::{FontId, Library};
 pub use parser::{EventData, ParsedTrack, ScriptInfo, StyleData, TrackPriv};
 pub use raster::gpu::{
-    GpuEffectLayer, GpuLayer, GpuSweep, GpuVectorFill, flatten_bezpath_to_segments,
+    GpuEffectLayer, GpuLayer, GpuRectClip, GpuSweep, GpuVectorFill, flatten_bezpath_to_segments,
     flatten_bezpath_to_stroke_segments,
 };
 

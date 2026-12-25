@@ -521,6 +521,8 @@ fn effect_layer(x: i32, y: i32, w: u32, h: u32, alpha: Vec<u8>, color: u32) -> G
         clip: None,
         source_segments: None,
         source_stroke: None,
+        cutout_segments: None,
+        clip_rect: None,
         color,
         kind: ImageKind::Shadow,
         blur_be: 0,

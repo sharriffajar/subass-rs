@@ -68,6 +68,27 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **GPU outline cutout & analytic rect clip + cached `vector_bench` (`ass-gpu` milestone 6):**
+  `ass-core` adds `GpuRectClip`, `GpuEffectLayer::{cutout_segments, clip_rect}`
+  to eliminate CPU `fill_all_mask` rasterization/upload and CPU rectangular
+  `\clip`/`\iclip` masks in `render_gpu_frame_vector`. `ass-gpu` adds
+  `@binding(3) cutout_tex` (deduplicated per frame via `cutout_gen`) and
+  analytic rect clip math directly inside `finalize.wgsl`, plus `--cached` mode
+  in `examples/vector_bench.rs`. Verified on real **Vulkan Tesla T4 (NVIDIA,
+  driver `580.82.7.0`)** with `ASS_GPU_REQUIRE_DEVICE=1`: 6/6 unit + 14/14
+  `gpu_composite` + 6/6 `gpu_vector_fill` + 1 doctest passed.
+  Release `vector_bench` **cached** medians (CPU / M4 / `vec` with CPU prep):
+  `blur_1080p` `4.25 / 4.64 (3.83) / 3.78 (1.18) ms`,
+  `shadow_1080p` `6.51 / 0.78 (0.16) / 0.78 (0.16) ms`,
+  `heavy_1080p` `10.03 / 2.89 (1.76) / 2.58 (0.37) ms`,
+  `layered_1080p` `13.76 / 7.86 (6.41) / 6.58 (1.69) ms`,
+  `heavy_4k` `41.27 / 5.82 (3.26) / 5.81 (0.59) ms` (CPU prep down **69–82%**).
+  **Uncached** medians (CPU / M4 / `vec` with CPU prep):
+  `blur_1080p` `13.32 / 7.24 (6.38) / 4.45 (2.06) ms`,
+  `shadow_1080p` `21.52 / 11.87 (11.23) / 9.45 (6.53) ms`,
+  `heavy_1080p` `23.55 / 4.76 (3.81) / 3.67 (1.09) ms`,
+  `layered_1080p` `23.97 / 10.72 (9.14) / 9.79 (2.11) ms`,
+  `heavy_4k` `54.76 / 8.93 (6.30) / 9.54 (1.78) ms` (CPU prep down **68–77%**).
 - **GPU anisotropic stroke rasterizer + `vector_bench` (`ass-gpu` milestone 5b):**
   `ass-core` adds `flatten_bezpath_to_stroke_segments` (retaining horizontal
   segments) and `GpuEffectLayer::source_stroke: Option<[f32; 2]>`, wiring

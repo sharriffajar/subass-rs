@@ -188,7 +188,12 @@ fn main() {
         },
     ];
 
-    println!("uncached end-to-end (cache_enabled=false): CPU vs render_gpu_frame vs render_gpu_frame_vector (fill+anisotropic stroke on GPU)");
+    let cached = std::env::args().any(|a| a == "--cached");
+    println!(
+        "{} end-to-end (cache_enabled={}): CPU vs render_gpu_frame vs render_gpu_frame_vector (fill+anisotropic stroke+cutout+rect-clip on GPU)",
+        if cached { "cached" } else { "uncached" },
+        cached,
+    );
     for case in cases {
         let bytes = std::fs::read(root.join("fixtures").join(case.fixture)).expect("read fixture");
         let track = parse_script(&bytes);
@@ -198,7 +203,7 @@ fn main() {
             storage_w: case.width,
             storage_h: case.height,
             default_family: Some("Liberation Sans".into()),
-            cache_enabled: false,
+            cache_enabled: cached,
             ..Default::default()
         };
         let mut cpu_renderer = Renderer::new(cfg.clone());
