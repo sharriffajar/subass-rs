@@ -14,11 +14,11 @@ jobs:
         with:
           components: clippy
       - name: Build pure-Rust workspace (release)
-        run: cargo build --workspace --exclude ass-diff-test --release
+        run: cargo build --workspace --exclude subrs-diff-test --release
       - name: Test pure-Rust workspace
-        run: cargo test --workspace --exclude ass-diff-test
+        run: cargo test --workspace --exclude subrs-diff-test
       - name: Clippy pure-Rust workspace
-        run: cargo clippy --workspace --exclude ass-diff-test --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude subrs-diff-test --all-targets -- -D warnings
       - name: Stage libass.so.9
         run: bash scripts/stage_libass.sh
       - name: Verify SONAME and zero C font/shaping links
@@ -28,11 +28,11 @@ jobs:
           ! nm target/release/libass.so.9 | grep -qE ' (FT_|hb_|Fc|fribidi_)'
       - name: Verify single read-fonts version
         run: |
-          test -z "$(cargo tree --workspace --exclude ass-diff-test -d | grep '^read-fonts ' || true)"
+          test -z "$(cargo tree --workspace --exclude subrs-diff-test -d | grep '^read-fonts ' || true)"
       - uses: actions/upload-artifact@v4
         with:
           name: libass-so-9
-          path: target/release/libass_capi.so
+          path: target/release/libsubrs_capi.so
 
   parity-and-smoke:
     needs: pure-rust
@@ -55,10 +55,10 @@ jobs:
         run: bash scripts/stage_libass.sh
       - name: Run standalone dlopen zero-C probe
         run: |
-          gcc crates/ass-diff-test/tests/dlopen_probe.c -ldl -o target/dlopen_probe
+          gcc crates/subrs-diff-test/tests/dlopen_probe.c -ldl -o target/dlopen_probe
           ./target/dlopen_probe
-      - name: Clippy and run ass-diff-test
+      - name: Clippy and run subrs-diff-test
         run: |
-          cargo clippy -p ass-diff-test --all-targets -- -D warnings
-          cargo build -p ass-diff-test --release
-          ./target/release/ass-diff-test --fixtures fixtures/ --out target/diff/
+          cargo clippy -p subrs-diff-test --all-targets -- -D warnings
+          cargo build -p subrs-diff-test --release
+          ./target/release/subrs-diff-test --fixtures fixtures/ --out target/diff/

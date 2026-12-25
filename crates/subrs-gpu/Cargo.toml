@@ -1,0 +1,18 @@
+[package]
+name = "subrs-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+subrs-core = { path = "../subrs-core", version = "0.2.0" }
+bytemuck.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true

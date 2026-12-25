@@ -26,7 +26,7 @@ Legenda:
 - [x] **#8 Fuzzing** — target `fuzz_render` dan `fuzz_capi` di samping `fuzz_parse`; kampanye berbatas 180 s / 180 s / 60 s tanpa crash/OOM.
 - [x] **#9 Profiling & optimasi awal** — profiling jalur cached, fusi konversi u8→f32 pada pass horizontal pertama box blur (bit-identical), benchmark cached + `--no-cache` BASE tercatat.
 
-### GPU (`ass-gpu`, opsional, tidak masuk `libass.so.9`)
+### GPU (`subrs-gpu`, opsional, tidak masuk `libass.so.9`)
 
 - [x] **Milestone 1 kompositing & ekspor tekstur** — `wgpu` 31 ke `wgpu::TextureView`/`wgpu::Texture` (`Rgba8Unorm`/`Bgra8Unorm`), premultiplied alpha, atlas `R8Unorm` multi-page, cache halaman + instance buffer. Baseline T4 release (composite + wait, median): dialogue 1080p `0.157 ms` (CPU naif `3.008 ms`), heavy 1080p `0.320 ms` (`10.182 ms`), dialogue 4K `0.354 ms` (`13.002 ms`), heavy 4K `0.860 ms` (`41.542 ms`).
 - [x] **Milestone 2 pipeline efek GPU** — `GpuLayer::{Image,Effect}` melalui `Renderer::render_gpu_frame`, blur `\be`/`\blur`, shadow shift, cutout outline, clip, dan opacity di `blur.wgsl`/`finalize.wgsl` (`Rgba16Float` ping-pong).
@@ -39,22 +39,22 @@ Legenda:
 
 ### Optimasi CPU & Cache (pasca-GPU M6b)
 
-- [x] **Custom CPU analytic scanline rasterizer** (`crates/ass-core/src/raster/scanline.rs`) — prefix-sum trapezoid area ala `ftgrays` (`#![forbid(unsafe_code)]`, zero new deps), fused zero-on-read + dirty span `[row_min, row_max]`, menggantikan `tiny-skia::Mask::fill_path` di `raster/mod.rs` dan `raster/gpu.rs`, ditambah zero-row skip Q8 box blur & branchless fixed-point opacity. Cached `typesetting` 1080p `2.800 → 2.015 ms` (-28%, p95 -40%), `typeset_4k` `6.247 → 5.609 ms` (-10%, p95 -29%); uncached `dialogue` 1080p `3.233 → 1.954 ms` (-40%), `dialogue_dynamic` `8.399 → 4.940 ms` (-41%), `dialogue_4k` `5.594 → 3.792 ms` (-32%).
+- [x] **Custom CPU analytic scanline rasterizer** (`crates/subrs-core/src/raster/scanline.rs`) — prefix-sum trapezoid area ala `ftgrays` (`#![forbid(unsafe_code)]`, zero new deps), fused zero-on-read + dirty span `[row_min, row_max]`, menggantikan `tiny-skia::Mask::fill_path` di `raster/mod.rs` dan `raster/gpu.rs`, ditambah zero-row skip Q8 box blur & branchless fixed-point opacity. Cached `typesetting` 1080p `2.800 → 2.015 ms` (-28%, p95 -40%), `typeset_4k` `6.247 → 5.609 ms` (-10%, p95 -29%); uncached `dialogue` 1080p `3.233 → 1.954 ms` (-40%), `dialogue_dynamic` `8.399 → 4.940 ms` (-41%), `dialogue_4k` `5.594 → 3.792 ms` (-32%).
 - [x] **4-tier LRU & multi-frame `CompositeCache`** — `CompositeCache` (`glyph_limit / 8` = 4 MiB default, max 8 entri) sebagai tier ke-4 di `RenderCaches` untuk scrubbing/looping bolak-balik sambil menjaga `ChangeKind::Content` saat pindah frame dan `ChangeKind::Unchanged` pada frame berurutan identik.
 
 ### Verifikasi terakhir yang sudah lulus
 
 - [x] **Parity vs `libass.so.9`** — **139/139 lulus**: `dialogue` 44/44 (min `SSIM_RGB 0.9746`, `bbox_delta_px <= 1`), `typesetting` 95/95 (min `SSIM_RGB 0.9574`, `bbox_delta_px <= 2`).
-- [x] **Tests** — `ass-core` 44/44, `ass-capi` 6/6, `ass-gpu` 6 unit + 14 `gpu_composite` + 6 `gpu_vector_fill` + 1 doctest; `clippy -D warnings` bersih untuk workspace dan `ass-diff-test`. *(Pasca-scanline CPU, `gpu_vector_fill` diverifikasi lokal di `Gl llvmpipe`.)*
+- [x] **Tests** — `subrs-core` 44/44, `subrs-capi` 6/6, `subrs-gpu` 6 unit + 14 `gpu_composite` + 6 `gpu_vector_fill` + 1 doctest; `clippy -D warnings` bersih untuk workspace dan `subrs-diff-test`. *(Pasca-scanline CPU, `gpu_vector_fill` diverifikasi lokal di `Gl llvmpipe`.)*
 - [x] **Benchmark CPU cached** — single-thread release, semua target lulus: `dialogue`/`static`/`dialogue_4k` `0.000 ms`, `dialogue_dynamic` 1080p `0.232 ms` (≤ 2 ms), `dialogue_dynamic_4k` `0.560 ms` (≤ 4 ms), `typesetting` 1080p `2.030 ms` (≤ 10 ms), `typeset_4k` `5.735 ms` (≤ 40 ms).
 - [x] **Pure Rust & supply chain** — tanpa `DT_NEEDED`/simbol FreeType, HarfBuzz, FriBidi, Fontconfig; `SONAME libass.so.9`; `dlopen_probe`, smoke test `mpv`/`ffmpeg`, `cargo audit`, `cargo deny check`, dan `abi_layout` lulus.
 - [x] **Fuzz berbatas** — `fuzz_render` 5.095 eksekusi / 181 s, `fuzz_capi` 3.761 / 181 s, `fuzz_parse` 22.911 / 61 s; nol crash/OOM.
 
 ## Prioritas dekat (kandidat `v0.2.0`)
 
-- [x] **Release gate & rilis `v0.2.0`** — `abi_layout`, `SONAME libass.so.9`, simbol/link bebas C font/shaping & `wgpu`, `cargo audit`, `cargo deny check`, smoke test `mpv`/`ffmpeg`, `ass-core` 47/47, `ass-capi` 6/6, `ass-gpu` 6 unit + 14 `gpu_composite` + 6 `gpu_vector_fill` + 1 doctest, parity **139/139** (`dialogue` min `0.9746`, `typesetting` `0.9574`). *(Catatan: pasca-scanline CPU & fix `aux_gen`, `gpu_vector_fill` diverifikasi lokal di `Gl llvmpipe`.)*
+- [x] **Release gate & rilis `v0.2.0`** — `abi_layout`, `SONAME libass.so.9`, simbol/link bebas C font/shaping & `wgpu`, `cargo audit`, `cargo deny check`, smoke test `mpv`/`ffmpeg`, `subrs-core` 47/47, `subrs-capi` 6/6, `subrs-gpu` 6 unit + 14 `gpu_composite` + 6 `gpu_vector_fill` + 1 doctest, parity **139/139** (`dialogue` min `0.9746`, `typesetting` `0.9574`). *(Catatan: pasca-scanline CPU & fix `aux_gen`, `gpu_vector_fill` diverifikasi lokal di `Gl llvmpipe`.)*
 - [x] **Auto-deteksi encoding non-UTF-8** tanpa argumen `codepage` eksplisit (`SHIFT_JIS`, `EUC_KR`, `GBK`, `BIG5`, `WINDOWS_1252` via `encoding_rs`, UTF-8/ASCII tetap zero-copy fast path; terverifikasi unit test `auto_detects_non_utf8_without_codepage`).
-- [x] **HTML heatmap interaktif** untuk `ass-diff-test` (`target/diff/report.html` self-contained dari `crates/ass-diff-test/src/html.rs`: KPI cards, filter kategori/status, pencarian, sorting, grid heatmap SSIM, dan preview modal diff PNG).
+- [x] **HTML heatmap interaktif** untuk `subrs-diff-test` (`target/diff/report.html` self-contained dari `crates/subrs-diff-test/src/html.rs`: KPI cards, filter kategori/status, pencarian, sorting, grid heatmap SSIM, dan preview modal diff PNG).
 
 ## Ditunda / opsional (`v1.1+`)
 

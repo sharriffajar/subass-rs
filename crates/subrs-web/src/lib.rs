@@ -1,0 +1,233 @@
+#![forbid(unsafe_code)]
+
+//! Experimental WASM + WebGPU bindings for `subrs` (`subrs-core` + `subrs-gpu`).
+//!
+//! Build with:
+//! ```sh
+//! wasm-pack build crates/subrs-web --target web --out-dir ../../web/pkg --release
+//! ```
+
+use subrs_core::parser::parse_script;
+use subrs_core::{Library, LibraryConfig, ParsedTrack, RenderConfig, Renderer};
+use subrs_gpu::GpuCompositor;
+use wasm_bindgen::prelude::*;
+use web_sys::HtmlCanvasElement;
+
+struct WebGpuState {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    compositor: GpuCompositor,
+}
+
+#[wasm_bindgen]
+pub struct SubrsPlayer {
+    lib: Library,
+    track: ParsedTrack,
+    renderer: Renderer,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    gpu: Option<WebGpuState>,
+}
+
+#[wasm_bindgen]
+impl SubrsPlayer {
+    /// Create a pure-Rust `subrs` player with no OS font scanning (load fonts via `add_font`).
+    #[wasm_bindgen(constructor)]
+    pub fn new(width: u32, height: u32) -> Self {
+        let lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            ..Default::default()
+        });
+        let renderer = Renderer::new(RenderConfig {
+            frame_w: width,
+            frame_h: height,
+            ..Default::default()
+        });
+        let track = parse_script(b"");
+        let rgba = vec![0u8; width as usize * height as usize * 4];
+        Self {
+            lib,
+            track,
+            renderer,
+            width,
+            height,
+            rgba,
+            gpu: None,
+        }
+    }
+
+    /// Resize the logical frame dimensions.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        self.renderer.cfg.frame_w = self.width;
+        self.renderer.cfg.frame_h = self.height;
+        self.rgba.resize(self.width as usize * self.height as usize * 4, 0);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.config.width = self.width;
+            gpu.config.height = self.height;
+            gpu.surface.configure(&gpu.device, &gpu.config);
+        }
+    }
+
+    /// Register an in-memory `.ttf`/`.otf`/`.ttc` font face.
+    pub fn add_font(&mut self, name: &str, bytes: &[u8]) -> bool {
+        self.lib.add_memory_font(name, bytes.to_vec())
+    }
+
+    /// Parse and replace the active ASS/SSA script.
+    pub fn set_script(&mut self, script_bytes: &[u8]) {
+        self.track = parse_script(script_bytes);
+    }
+
+    /// Initialize the `wgpu` WebGPU backend on the provided `<canvas>`.
+    pub async fn init_webgpu(&mut self, canvas: HtmlCanvasElement) -> Result<(), JsValue> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|e| JsValue::from_str(&format!("create_surface failed: {e}")))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .map_err(|e| JsValue::from_str(&format!("request_adapter failed: {e}")))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .map_err(|e| JsValue::from_str(&format!("request_device failed: {e}")))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm))
+            .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: self.width.max(1),
+            height: self.height.max(1),
+            present_mode: caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo),
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        let compositor = GpuCompositor::new(&device, format)
+            .map_err(|e| JsValue::from_str(&format!("GpuCompositor::new failed: {e}")))?;
+
+        self.gpu = Some(WebGpuState {
+            surface,
+            device,
+            queue,
+            config,
+            compositor,
+        });
+        Ok(())
+    }
+
+    /// Returns `true` when the WebGPU backend is initialized and active.
+    pub fn has_webgpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Render a single frame via WebGPU (`render_gpu_frame_vector` + `GpuCompositor`).
+    pub fn render_webgpu(&mut self, now_ms: f64) -> Result<(), JsValue> {
+        let gpu = self
+            .gpu
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("WebGPU not initialized"))?;
+        let layers = self
+            .renderer
+            .render_gpu_frame_vector(&self.lib, &self.track, now_ms as i64);
+        let frame = gpu
+            .surface
+            .get_current_texture()
+            .map_err(|e| JsValue::from_str(&format!("get_current_texture failed: {e}")))?;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        gpu.compositor
+            .composite_frame_to_view(
+                &gpu.device,
+                &gpu.queue,
+                &view,
+                gpu.config.width,
+                gpu.config.height,
+                &layers,
+                wgpu::Color::TRANSPARENT,
+            )
+            .map_err(|e| JsValue::from_str(&format!("composite_frame_to_view failed: {e}")))?;
+        frame.present();
+        Ok(())
+    }
+
+    /// CPU fallback: render a frame into an RGBA byte buffer (straight alpha) for Canvas2D.
+    pub fn render_to_rgba(&mut self, now_ms: f64) -> Vec<u8> {
+        self.rgba.fill(0);
+        let (images, _) = self.renderer.render_frame(&self.lib, &self.track, now_ms as i64);
+        let fw = self.width as i32;
+        let fh = self.height as i32;
+
+        for img in images {
+            let sr = ((img.color >> 24) & 0xFF) as f32;
+            let sg = ((img.color >> 16) & 0xFF) as f32;
+            let sb = ((img.color >> 8) & 0xFF) as f32;
+            let color_a = (255 - (img.color & 0xFF)) as f32 / 255.0;
+            if color_a <= 0.0 {
+                continue;
+            }
+            for row in 0..img.h as i32 {
+                let dy = img.y + row;
+                if dy < 0 || dy >= fh {
+                    continue;
+                }
+                let src_row = row as usize * img.stride;
+                let dst_row = dy as usize * self.width as usize;
+                for col in 0..img.w as i32 {
+                    let dx = img.x + col;
+                    if dx < 0 || dx >= fw {
+                        continue;
+                    }
+                    let mask = img.alpha[src_row + col as usize] as f32 / 255.0;
+                    let sa = mask * color_a;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let off = (dst_row + dx as usize) * 4;
+                    let da = self.rgba[off + 3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.0 {
+                        let inv_out = 1.0 / out_a;
+                        self.rgba[off] = ((sr * sa + self.rgba[off] as f32 * da * (1.0 - sa)) * inv_out)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        self.rgba[off + 1] = ((sg * sa + self.rgba[off + 1] as f32 * da * (1.0 - sa)) * inv_out)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        self.rgba[off + 2] = ((sb * sa + self.rgba[off + 2] as f32 * da * (1.0 - sa)) * inv_out)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        self.rgba[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        self.rgba.clone()
+    }
+}

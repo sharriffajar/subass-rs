@@ -24,12 +24,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrayref"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -42,52 +36,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 dependencies = [
  "libloading",
-]
-
-[[package]]
-name = "ass-capi"
-version = "0.2.0"
-dependencies = [
- "ass-core",
- "libc",
-]
-
-[[package]]
-name = "ass-core"
-version = "0.2.0"
-dependencies = [
- "encoding_rs",
- "harfrust",
- "icu_properties",
- "kurbo",
- "read-fonts",
- "skrifa",
- "tiny-skia",
- "tracing",
- "unicode-bidi",
-]
-
-[[package]]
-name = "ass-diff-test"
-version = "0.2.0"
-dependencies = [
- "ass-capi",
- "ass-core",
- "pkg-config",
- "png",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "ass-gpu"
-version = "0.2.0"
-dependencies = [
- "ass-core",
- "bytemuck",
- "pollster",
- "wgpu",
 ]
 
 [[package]]
@@ -1146,10 +1094,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
-name = "strict-num"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+name = "subrs-capi"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "subrs-core",
+]
+
+[[package]]
+name = "subrs-core"
+version = "0.2.0"
+dependencies = [
+ "encoding_rs",
+ "harfrust",
+ "icu_properties",
+ "kurbo",
+ "read-fonts",
+ "skrifa",
+ "tracing",
+ "unicode-bidi",
+]
+
+[[package]]
+name = "subrs-diff-test"
+version = "0.2.0"
+dependencies = [
+ "pkg-config",
+ "png",
+ "serde",
+ "serde_json",
+ "subrs-capi",
+ "subrs-core",
+ "toml",
+]
+
+[[package]]
+name = "subrs-gpu"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "subrs-core",
+ "wgpu",
+]
 
 [[package]]
 name = "syn"
@@ -1211,31 +1198,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "tiny-skia"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"
-dependencies = [
- "arrayref",
- "arrayvec",
- "bytemuck",
- "cfg-if",
- "log",
- "tiny-skia-path",
-]
-
-[[package]]
-name = "tiny-skia-path"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edca365c3faccca67d06593c5980fa6c57687de727a03131735bb85f01fdeeb9"
-dependencies = [
- "arrayref",
- "bytemuck",
- "strict-num",
 ]
 
 [[package]]

@@ -37,8 +37,8 @@ jobs:
         with:
           key: release-${{ matrix.name }}
 
-      - name: Build ass-capi (release)
-        run: cargo build --release --locked -p ass-capi --target ${{ matrix.target }}
+      - name: Build subrs-capi (release)
+        run: cargo build --release --locked -p subrs-capi --target ${{ matrix.target }}
 
       - name: Package Linux artifact
         if: matrix.os == 'ubuntu-latest'
@@ -46,7 +46,7 @@ jobs:
         run: |
           PKG="subrs-${{ github.ref_name }}-${{ matrix.name }}"
           mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/libass_capi.so" "dist/${PKG}/libass.so.9"
+          cp "target/${{ matrix.target }}/release/libsubrs_capi.so" "dist/${PKG}/libass.so.9"
           ln -s libass.so.9 "dist/${PKG}/libass.so"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
@@ -58,7 +58,7 @@ jobs:
         run: |
           PKG="subrs-${{ github.ref_name }}-${{ matrix.name }}"
           mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/libass_capi.dylib" "dist/${PKG}/libass.9.dylib"
+          cp "target/${{ matrix.target }}/release/libsubrs_capi.dylib" "dist/${PKG}/libass.9.dylib"
           ln -s libass.9.dylib "dist/${PKG}/libass.dylib"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
@@ -70,7 +70,7 @@ jobs:
         run: |
           $pkg = "subrs-${{ github.ref_name }}-${{ matrix.name }}"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/ass_capi.dll" "dist/$pkg/libass-9.dll"
+          Copy-Item "target/${{ matrix.target }}/release/subrs_capi.dll" "dist/$pkg/libass-9.dll"
           Copy-Item "LICENSE-MIT","LICENSE-APACHE","README.md" "dist/$pkg/"
           Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip"
           Remove-Item -Recurse -Force "dist/$pkg"
