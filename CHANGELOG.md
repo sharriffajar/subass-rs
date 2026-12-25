@@ -68,6 +68,29 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **Custom pure-Rust analytic CPU scanline rasterizer + blur/opacity opts:**
+  adds `crates/ass-core/src/raster/scanline.rs` (`fill_bezpath_analytic` and
+  `fill_tiny_skia_analytic`): an `ftgrays`-style single-buffer prefix-sum
+  analytic trapezoid rasterizer with thread-local scratch reuse, fused
+  zero-on-read resolution, and per-row `[row_min, row_max]` dirty span
+  tracking, replacing `tiny-skia::Mask::fill_path` across `raster/mod.rs` and
+  `raster/gpu.rs` (zero new deps, `#![forbid(unsafe_code)]`). Also adds
+  zero-row skipping in Q8 box blur (`box_h_u8`/`box_h_u16`) and branchless
+  fixed-point opacity multiplication in `finalize_and_emit` /
+  `finalize_and_emit_shifted`.
+  Verified: **139/139 parity** vs `libass.so.9` (dialogue min `SSIM_RGB 0.9738
+  → 0.9746`, max bbox `1`; typesetting min `SSIM_RGB 0.9573 → 0.9574`, max
+  bbox `2`), `ass-core` 43/43, `ass-capi` 6/6, `ass-gpu` 6 unit + 14
+  `gpu_composite` + 6 `gpu_vector_fill` + 1 doctest, clippy `-D warnings` clean.
+  Single-thread release `ass-diff-test --bench` vs previous baseline:
+  - **Cached:** `typesetting` 1080p `2.800 → 2.015 ms` (**-28%**, p95 `4.471 → 2.661 ms`),
+    `dialogue_dynamic_4k` `0.558 → 0.534 ms` (p95 `0.769 → 0.659 ms`),
+    `typeset_4k` `6.247 → 5.609 ms` (**-10%**, p95 `8.904 → 6.291 ms`).
+  - **Uncached:** `dialogue` 1080p `3.233 → 1.954 ms` (**-40%**),
+    `dialogue_dynamic` 1080p `8.399 → 4.940 ms` (**-41%**),
+    `typesetting` 1080p `6.622 → 5.571 ms` (**-16%**),
+    `dialogue_4k` `5.594 → 3.792 ms` (**-32%**),
+    `dialogue_dynamic_4k` `14.150 → 9.845 ms` (**-30%**).
 - **GPU vector `\clip`/`\iclip` + 16×8 2D tile-binned `vector_fill.wgsl` (`ass-gpu` milestone 6b):**
   `ass-core` adds `GpuEffectLayer::{clip_segments, clip_inverse}` so vector
   `\clip`/`\iclip` shapes are flattened and rasterized on the GPU instead of

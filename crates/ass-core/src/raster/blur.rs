@@ -336,8 +336,12 @@ fn box_h_u8(
     let n = n as usize;
     for y in 0..h {
         let row = &src[y * w..(y + 1) * w];
-        prefix_row_u8(row, w, r, prefix);
         let out = &mut dst[y * w..(y + 1) * w];
+        if row.iter().all(|&v| v == 0) {
+            out.fill(0);
+            continue;
+        }
+        prefix_row_u8(row, w, r, prefix);
         for x in 0..w {
             let diff = prefix[x + n] - prefix[x];
             out[x] = ((diff * recip + 128) >> 8) as u16;
@@ -359,8 +363,12 @@ fn box_h_u16(
     let n = n as usize;
     for y in 0..h {
         let row = &src[y * w..(y + 1) * w];
-        prefix_row_u16(row, w, r, prefix);
         let out = &mut dst[y * w..(y + 1) * w];
+        if row.iter().all(|&v| v == 0) {
+            out.fill(0);
+            continue;
+        }
+        prefix_row_u16(row, w, r, prefix);
         for x in 0..w {
             let diff = prefix[x + n] - prefix[x];
             out[x] = ((diff * recip + 32768) >> 16) as u16;

@@ -14,6 +14,7 @@ pub mod blur;
 pub mod clip;
 pub mod drawing;
 pub mod gpu;
+pub mod scanline;
 pub mod transform3d;
 
 use std::collections::BTreeMap;
@@ -23,7 +24,7 @@ use read_fonts::TableProvider;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Stroke, Transform};
+use tiny_skia::{LineCap, LineJoin, PathBuilder, Stroke, Transform};
 
 use crate::cache::{GlyphBitmapCache, GlyphBitmapKey, GlyphMask, OutlineCache};
 use crate::fonts::Library;
@@ -92,14 +93,6 @@ pub fn rasterize_single_event(
     rasterize_event(lib, ev, embedded, cfg, outline_cache, glyph_cache, out);
 }
 
-fn alloc_mask(w: u32, h: u32) -> Option<Mask> {
-    let pixels = (w as usize).checked_mul(h as usize)?;
-    if pixels == 0 || pixels > MAX_LAYER_PIXELS {
-        return None;
-    }
-    Mask::new(w, h)
-}
-
 fn alloc_zero_vec(len: usize) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_LAYER_PIXELS {
         return None;
@@ -156,17 +149,14 @@ fn finalize_and_emit(
         buf
     };
     if ev.opacity < 0.9999 {
-        let op = ev.opacity.clamp(0.0, 1.0);
-        let mut any = false;
+        let op_q = (ev.opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+        let mut any = 0u8;
         for a in &mut cropped {
-            let v = *a;
-            if v != 0 {
-                let nv = (v as f32 * op + 0.5) as u8;
-                *a = nv;
-                any |= nv != 0;
-            }
+            let nv = ((*a as u32 * op_q + 128) >> 8) as u8;
+            *a = nv;
+            any |= nv;
         }
-        if !any {
+        if any == 0 {
             return;
         }
     } else if !cropped.iter().any(|&a| a > 0) {
@@ -242,17 +232,14 @@ fn finalize_and_emit_shifted(
         apply_clip(clip, cx0, cy0, cw, ch, &mut cropped);
     }
     if ev.opacity < 0.9999 {
-        let op = ev.opacity.clamp(0.0, 1.0);
-        let mut any = false;
+        let op_q = (ev.opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+        let mut any = 0u8;
         for a in &mut cropped {
-            let v = *a;
-            if v != 0 {
-                let nv = (v as f32 * op + 0.5) as u8;
-                *a = nv;
-                any |= nv != 0;
-            }
+            let nv = ((*a as u32 * op_q + 128) >> 8) as u8;
+            *a = nv;
+            any |= nv;
         }
-        if !any {
+        if any == 0 {
             return;
         }
     } else if !cropped.iter().any(|&a| a > 0) {
@@ -617,15 +604,22 @@ fn glyph_mask(
     }
     let w = (rx - lx) as u32;
     let h = (ry - ly) as u32;
-    let mut mask = alloc_mask(w, h)?;
-    let tx = Transform::from_translate(-(lx as f32), -(ly as f32));
-    mask.fill_path(&render_path, FillRule::Winding, true, tx);
+    let mut data = alloc_zero_vec(w as usize * h as usize)?;
+    scanline::fill_tiny_skia_analytic(
+        &render_path,
+        -(lx as f32),
+        -(ly as f32),
+        w as usize,
+        h as usize,
+        0.15,
+        &mut data,
+    );
     let gm = GlyphMask {
         x: lx,
         y: ly,
         w,
         h,
-        alpha: std::sync::Arc::from(mask.take()),
+        alpha: std::sync::Arc::from(data),
     };
     let bytes = gm.alpha.len() + 32;
     glyph_cache.insert(key, gm.clone(), bytes);
@@ -1584,17 +1578,20 @@ fn rasterize_event(
     }
     let w = (x1 - x0) as u32;
     let h = (y1 - y0) as u32;
-    let tx = Transform::from_translate(-(x0 as f32), -(y0 as f32));
+    let wu = w as usize;
+    let hu = h as usize;
+    let tx_x = -(x0 as f32);
+    let tx_y = -(y0 as f32);
 
     // `fill_all` coverage is only needed to subtract fills from outlines.
     let mut fill_all_buf: Option<Vec<u8>> = if outline_groups.is_empty() {
         None
     } else {
-        let Some(mut fill_all_mask) = alloc_mask(w, h) else {
+        let Some(mut buf) = alloc_zero_vec(wu * hu) else {
             return;
         };
-        fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
-        Some(fill_all_mask.take())
+        scanline::fill_bezpath_analytic(&fill_all, tx_x, tx_y, wu, hu, 0.15, &mut buf);
+        Some(buf)
     };
 
     // Pre-rasterize & blur each unique outline group once so matching shadows can reuse the mask.
@@ -1609,12 +1606,11 @@ fn rasterize_event(
         let Some(stroked) = stroke_path_anisotropic(&path, bx, by) else {
             continue;
         };
-        let Some(mut m) = alloc_mask(w, h) else {
+        let Some(mut buf) = alloc_zero_vec(wu * hu) else {
             continue;
         };
-        m.fill_path(&stroked, FillRule::Winding, true, tx);
-        let mut buf = m.take();
-        apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+        scanline::fill_tiny_skia_analytic(&stroked, tx_x, tx_y, wu, hu, 0.15, &mut buf);
+        apply_blur_pair(&mut buf, wu, hu, be, blur_q as f64 / 64.0);
         rendered_outlines.insert(*okey, buf);
     }
 
@@ -1637,23 +1633,22 @@ fn rasterize_event(
         {
             b.as_slice()
         } else {
-            let Some(path) = kurbo_to_tiny_skia(&bez) else {
-                continue;
-            };
-            let Some(mut m) = alloc_mask(w, h) else {
+            let Some(mut b) = alloc_zero_vec(wu * hu) else {
                 continue;
             };
             if has_bord {
+                let Some(path) = kurbo_to_tiny_skia(&bez) else {
+                    continue;
+                };
                 let bx = bx_q as f32 / 64.0;
                 let by = by_q as f32 / 64.0;
                 if let Some(stroked) = stroke_path_anisotropic(&path, bx, by) {
-                    m.fill_path(&stroked, FillRule::Winding, true, tx);
+                    scanline::fill_tiny_skia_analytic(&stroked, tx_x, tx_y, wu, hu, 0.15, &mut b);
                 }
             } else {
-                m.fill_path(&path, FillRule::Winding, true, tx);
+                scanline::fill_bezpath_analytic(&bez, tx_x, tx_y, wu, hu, 0.15, &mut b);
             }
-            let mut b = m.take();
-            apply_blur_pair(&mut b, w as usize, h as usize, be, blur_q as f64 / 64.0);
+            apply_blur_pair(&mut b, wu, hu, be, blur_q as f64 / 64.0);
             owned_src = b;
             owned_src.as_slice()
         };
@@ -1717,33 +1712,25 @@ fn rasterize_event(
             if (color & 0xFF) >= 0xFF {
                 continue;
             }
-            let Some(path) = kurbo_to_tiny_skia(&bez) else {
+            let Some(mut buf) = alloc_zero_vec(wu * hu) else {
                 continue;
             };
-            let Some(mut m) = alloc_mask(w, h) else {
-                continue;
-            };
-            m.fill_path(&path, FillRule::Winding, true, tx);
-            let mut buf = m.take();
-            apply_blur_pair(&mut buf, w as usize, h as usize, be, blur_q as f64 / 64.0);
+            scanline::fill_bezpath_analytic(&bez, tx_x, tx_y, wu, hu, 0.15, &mut buf);
+            apply_blur_pair(&mut buf, wu, hu, be, blur_q as f64 / 64.0);
             finalize_and_emit(out, x0, y0, w, h, buf, color, ImageKind::Character, ev, cfg);
         }
     }
 
     // 4. Emit partially swept karaoke (\kf/\K) dual-color Character fills.
     for item in sweep_items {
-        let Some(path) = kurbo_to_tiny_skia(&item.path) else {
+        let Some(mut base) = alloc_zero_vec(wu * hu) else {
             continue;
         };
-        let Some(mut m) = alloc_mask(w, h) else {
-            continue;
-        };
-        m.fill_path(&path, FillRule::Winding, true, tx);
-        let mut base = m.take();
+        scanline::fill_bezpath_analytic(&item.path, tx_x, tx_y, wu, hu, 0.15, &mut base);
         apply_blur_pair(
             &mut base,
-            w as usize,
-            h as usize,
+            wu,
+            hu,
             item.be,
             item.blur_q as f64 / 64.0,
         );

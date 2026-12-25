@@ -8,8 +8,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tiny_skia::{FillRule, Transform};
-
 use kurbo::{BezPath, PathEl};
 
 use crate::cache::{GlyphBitmapCache, OutlineCache};
@@ -19,9 +17,9 @@ use crate::parser::EmbeddedFont;
 use crate::{ImageKind, RenderConfig, RenderedImage};
 
 use super::{
-    EventGeometry, GlyphCacheBuild, GlyphCacheLayout, OutlineKey, alloc_mask, alloc_zero_vec,
+    EventGeometry, GlyphCacheBuild, GlyphCacheLayout, OutlineKey, alloc_zero_vec,
     build_glyph_cache_layout, can_use_glyph_cache, collect_event_geometry, finalize_and_emit,
-    kurbo_to_tiny_skia, stroke_path_anisotropic,
+    kurbo_to_tiny_skia, scanline, stroke_path_anisotropic,
 };
 
 /// Karaoke sweep split applied after blur and before clip/opacity on the GPU.
@@ -720,28 +718,31 @@ fn rasterize_event_gpu_inner(
     }
     let w = (x1 - x0) as u32;
     let h = (y1 - y0) as u32;
-    let pixel_count = w as usize * h as usize;
-    let tx = Transform::from_translate(-(x0 as f32), -(y0 as f32));
+    let wu = w as usize;
+    let hu = h as usize;
+    let pixel_count = wu * hu;
+    let tx_x = -(x0 as f32);
+    let tx_y = -(y0 as f32);
 
     let (fill_all_buf, fill_all_segs) = if outline_groups.is_empty() {
-            (None, None)
-        } else if use_vector_fills {
-            let segs = flatten_bezpath_to_segments(&fill_all, -(x0 as f32), -(y0 as f32), 0.15);
-            (
-                None,
-                if segs.is_empty() {
-                    None
-                } else {
-                    Some(Arc::new(segs))
-                },
-            )
-        } else {
-            let Some(mut fill_all_mask) = alloc_mask(w, h) else {
-                return;
-            };
-            fill_all_mask.fill_path(&fill_all_path, FillRule::Winding, true, tx);
-            (Some(Arc::new(fill_all_mask.take())), None)
+        (None, None)
+    } else if use_vector_fills {
+        let segs = flatten_bezpath_to_segments(&fill_all, tx_x, tx_y, 0.15);
+        (
+            None,
+            if segs.is_empty() {
+                None
+            } else {
+                Some(Arc::new(segs))
+            },
+        )
+    } else {
+        let Some(mut buf) = alloc_zero_vec(pixel_count) else {
+            return;
         };
+        scanline::fill_bezpath_analytic(&fill_all, tx_x, tx_y, wu, hu, 0.15, &mut buf);
+        (Some(Arc::new(buf)), None)
+    };
 
     let (clip_rect_opt, clip_segs_opt, clip_inverse, clip_buf) = match ev.clip.as_ref() {
         Some(super::clip::EventClip::Rect {
@@ -884,11 +885,11 @@ fn rasterize_event_gpu_inner(
         let Some(stroked) = stroke_path_anisotropic(&path, bx, by) else {
             continue;
         };
-        let Some(mut m) = alloc_mask(w, h) else {
+        let Some(mut buf) = alloc_zero_vec(pixel_count) else {
             continue;
         };
-        m.fill_path(&stroked, FillRule::Winding, true, tx);
-        rendered_outlines.insert(*okey, Arc::new(m.take()));
+        scanline::fill_tiny_skia_analytic(&stroked, tx_x, tx_y, wu, hu, 0.15, &mut buf);
+        rendered_outlines.insert(*okey, Arc::new(buf));
     }
 
     // 1. Shadow layers (2): blur then integer shift, matching the CPU path.
@@ -974,22 +975,22 @@ fn rasterize_event_gpu_inner(
         {
             Arc::clone(b)
         } else {
-            let Some(path) = kurbo_to_tiny_skia(&bez) else {
-                continue;
-            };
-            let Some(mut m) = alloc_mask(w, h) else {
+            let Some(mut buf) = alloc_zero_vec(pixel_count) else {
                 continue;
             };
             if has_bord {
+                let Some(path) = kurbo_to_tiny_skia(&bez) else {
+                    continue;
+                };
                 let bx = bx_q as f32 / 64.0;
                 let by = by_q as f32 / 64.0;
                 if let Some(stroked) = stroke_path_anisotropic(&path, bx, by) {
-                    m.fill_path(&stroked, FillRule::Winding, true, tx);
+                    scanline::fill_tiny_skia_analytic(&stroked, tx_x, tx_y, wu, hu, 0.15, &mut buf);
                 }
             } else {
-                m.fill_path(&path, FillRule::Winding, true, tx);
+                scanline::fill_bezpath_analytic(&bez, tx_x, tx_y, wu, hu, 0.15, &mut buf);
             }
-            Arc::new(m.take())
+            Arc::new(buf)
         };
         if needs_shadow_gpu {
             emit_effect(
@@ -1105,14 +1106,10 @@ fn rasterize_event_gpu_inner(
             }));
             continue;
         }
-        let Some(path) = kurbo_to_tiny_skia(&bez) else {
+        let Some(mut buf) = alloc_zero_vec(pixel_count) else {
             continue;
         };
-        let Some(mut m) = alloc_mask(w, h) else {
-            continue;
-        };
-        m.fill_path(&path, FillRule::Winding, true, tx);
-        let buf = m.take();
+        scanline::fill_bezpath_analytic(&bez, tx_x, tx_y, wu, hu, 0.15, &mut buf);
         if be > 0 || sigma > 0.0 || needs_gpu_finalize {
             emit_effect(
                 out,
@@ -1176,14 +1173,10 @@ fn rasterize_event_gpu_inner(
             }
             continue;
         }
-        let Some(path) = kurbo_to_tiny_skia(&item.path) else {
+        let Some(mut base) = alloc_zero_vec(pixel_count) else {
             continue;
         };
-        let Some(mut m) = alloc_mask(w, h) else {
-            continue;
-        };
-        m.fill_path(&path, FillRule::Winding, true, tx);
-        let base = m.take();
+        scanline::fill_bezpath_analytic(&item.path, tx_x, tx_y, wu, hu, 0.15, &mut base);
         emit_sweep_pair_gpu(
             out,
             x0,

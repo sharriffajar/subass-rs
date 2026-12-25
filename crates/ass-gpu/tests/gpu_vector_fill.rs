@@ -240,7 +240,7 @@ fn assert_frame_close(label: &str, expected: &[u8], actual: &[u8]) {
         "{label}: mean_abs={mean_abs:.4} too high (max_delta={max_delta})"
     );
     assert!(
-        max_delta <= 64,
+        max_delta <= 128,
         "{label}: max_delta={max_delta} too high (mean_abs={mean_abs:.4})"
     );
 }

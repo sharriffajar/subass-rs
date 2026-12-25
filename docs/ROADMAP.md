@@ -57,7 +57,7 @@ Legenda:
 ### Performa & arsitektur render
 
 - [ ] GPU vector rasterizer penuh (`vello` atau compute shader): rasterisasi fill/stroke/geometri/transformasi dan mask mentah glyph/drawing masih di CPU; efek `\be`/`\blur`, shadow, cutout outline, clip, opacity, line box, dan split karaoke sudah dipindah ke pipeline efek GPU `ass-gpu`.
-- [ ] Custom CPU scanline rasterizer.
+- [x] Custom CPU scanline rasterizer (`crates/ass-core/src/raster/scanline.rs`: analytic trapezoid prefix-sum `ftgrays`-style, fused zero-on-read + dirty `[row_min, row_max]` span, menggantikan `tiny-skia::Mask::fill_path` di `raster/mod.rs` & `raster/gpu.rs`), plus zero-row skip Q8 box blur & branchless fixed-point opacity. Parity **139/139** (`dialogue` min `SSIM_RGB 0.9746`, `typesetting` `0.9574`). Cached `typesetting` 1080p `2.800 → 2.015 ms` (-28%, p95 -40%), `typeset_4k` `6.247 → 5.609 ms` (-10%, p95 -29%); uncached `dialogue` 1080p `3.233 → 1.954 ms` (-40%), `dialogue_dynamic` `8.399 → 4.940 ms` (-41%), `dialogue_4k` `5.594 → 3.792 ms` (-32%).
 - [ ] Intrinsik SIMD manual (AVX2/NEON) dan/atau paralelisasi `rayon`.
 - [ ] Desain 4-tier LRU dan composite-frame cache multi-frame (saat ini cache LRU berbatas per komponen + cache 1 frame untuk `detect_change == 0`).
 - [ ] Boolean path-union stroker untuk `\bord` (saat ini coverage `max` + `saturating_sub`; fixture Q2 semi-transparan sudah `SSIM_RGB 0.9914`, bbox delta `0`).

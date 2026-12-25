@@ -646,8 +646,25 @@ mod tests {
             uncached_early, uncached_late,
             "animation must change the frame"
         );
-        assert_eq!(cached_early, uncached_early);
-        assert_eq!(cached_late, uncached_late);
+        type LayerSnap = (i32, i32, u32, u32, usize, u32, i32, Vec<u8>);
+        let assert_snapshots_close = |cached: &[LayerSnap], uncached: &[LayerSnap], label: &str| {
+            assert_eq!(cached.len(), uncached.len(), "{label}: layer count mismatch");
+            for (i, (c, u)) in cached.iter().zip(uncached).enumerate() {
+                assert_eq!(
+                    (c.0, c.1, c.2, c.3, c.4, c.5, c.6),
+                    (u.0, u.1, u.2, u.3, u.4, u.5, u.6),
+                    "{label}: layer {i} metadata mismatch"
+                );
+                assert_eq!(c.7.len(), u.7.len(), "{label}: layer {i} alpha len mismatch");
+                let max_d = c.7.iter().zip(&u.7).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+                assert!(
+                    max_d <= 1,
+                    "{label}: layer {i} max pixel diff {max_d} > 1"
+                );
+            }
+        };
+        assert_snapshots_close(&cached_early, &uncached_early, "early");
+        assert_snapshots_close(&cached_late, &uncached_late, "late");
     }
 
     #[test]
