@@ -207,6 +207,11 @@ impl Renderer {
             if self.caches.last_digest == Some(d) {
                 return (&self.last_images, ChangeKind::Unchanged);
             }
+            if let Some(cached) = self.caches.composites.get(&d) {
+                self.last_images = cached.clone();
+                self.caches.last_digest = Some(d);
+                return (&self.last_images, ChangeKind::Content);
+            }
             Some(d)
         } else {
             None
@@ -254,6 +259,12 @@ impl Renderer {
                     let bytes: usize = single.iter().map(|i| i.alpha.len() + 64).sum();
                     images.extend(single.iter().cloned());
                     self.caches.bitmaps.insert(ev_key, single, bytes);
+                }
+            }
+            if let Some(d) = digest {
+                let bytes: usize = images.iter().map(|i| i.alpha.len() + 64).sum();
+                if bytes > 0 {
+                    self.caches.composites.insert(d, images.clone(), bytes);
                 }
             }
             self.last_images = images;
@@ -724,5 +735,51 @@ mod tests {
         for (c, u) in cached_px.iter().zip(&uncached_px) {
             assert_composites_close(c, u);
         }
+    }
+
+    #[test]
+    fn composite_cache_reuses_alternating_frames_and_respects_change_kind() {
+        let lib = Library::new(LibraryConfig {
+            scan_system_fonts: false,
+            extra_font_dirs: vec![
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts"),
+            ],
+            ..Default::default()
+        });
+        let script = "[Script Info]\nPlayResX: 640\nPlayResY: 480\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\fad(500,500)}Scrub\n";
+        let track = parse_script(script.as_bytes());
+        let mut renderer = Renderer::new(RenderConfig {
+            frame_w: 640,
+            frame_h: 480,
+            cache_enabled: true,
+            ..Default::default()
+        });
+
+        let (a1, ch_a1) = renderer.render_frame(&lib, &track, 100);
+        let a1_px = composite_layers(640, 480, a1);
+        assert_eq!(ch_a1, ChangeKind::Content);
+        assert_eq!(renderer.caches.composites.len(), 1);
+
+        let (_, ch_a_same) = renderer.render_frame(&lib, &track, 100);
+        assert_eq!(ch_a_same, ChangeKind::Unchanged);
+
+        let (b1, ch_b1) = renderer.render_frame(&lib, &track, 400);
+        let b1_px = composite_layers(640, 480, b1);
+        assert_eq!(ch_b1, ChangeKind::Content);
+        assert_ne!(a1_px, b1_px);
+        assert_eq!(renderer.caches.composites.len(), 2);
+
+        // Switching back to frame A hits Tier 4 composite cache and reports Content change.
+        let (a2, ch_a2) = renderer.render_frame(&lib, &track, 100);
+        assert_eq!(ch_a2, ChangeKind::Content);
+        assert_eq!(composite_layers(640, 480, a2), a1_px);
+        assert_eq!(renderer.caches.composites.len(), 2);
+
+        // Repeating frame A immediately uses the 1-frame digest fast path.
+        let (_, ch_a3) = renderer.render_frame(&lib, &track, 100);
+        assert_eq!(ch_a3, ChangeKind::Unchanged);
+
+        renderer.clear_caches();
+        assert_eq!(renderer.caches.composites.len(), 0);
     }
 }

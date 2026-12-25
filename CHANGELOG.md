@@ -68,6 +68,17 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **4-tier LRU composite-frame cache (`CompositeCache`):** adds a bounded
+  multi-frame composite cache (`glyph_limit / 8` = 4 MiB default, max 8
+  entries) as Tier 4 of `RenderCaches` alongside `OutlineCache`,
+  `GlyphBitmapCache`, and `LayoutCache`/`BitmapCache`. Alternating/scrubbed
+  frames hit `CompositeCache` directly by structural frame digest while still
+  reporting `ChangeKind::Content` on frame switch and `ChangeKind::Unchanged`
+  on consecutive identical frames. Wired into `sync_generation`, `set_limits`,
+  and `clear`. Verified: `ass-core` 44/44, `ass-capi` 6/6, clippy `-D warnings`
+  clean; single-thread release `ass-diff-test --bench` keeps all targets green
+  (`dialogue_dynamic` 1080p `0.232 ms`, 4K `0.560 ms`, `typesetting`
+  `2.030 ms`, `typeset_4k` `5.735 ms`).
 - **Custom pure-Rust analytic CPU scanline rasterizer + blur/opacity opts:**
   adds `crates/ass-core/src/raster/scanline.rs` (`fill_bezpath_analytic` and
   `fill_tiny_skia_analytic`): an `ftgrays`-style single-buffer prefix-sum
