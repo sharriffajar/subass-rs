@@ -554,4 +554,48 @@ mod tests {
         c.insert(5, 50, 1);
         assert_eq!(c.len(), 3);
     }
+
+    #[test]
+    fn byte_lru_invariants_hold_under_churn() {
+        let mut c: ByteLruCache<u32, u32> = ByteLruCache::new(64);
+        c.set_max_entries(8);
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for i in 0..500u32 {
+            let k = (next() % 16) as u32;
+            let op = next() % 4;
+            match op {
+                0 => {
+                    let _ = c.get(&k);
+                }
+                1 => {
+                    let bytes = (next() % 80) as usize;
+                    c.insert(k, i, bytes);
+                }
+                2 => {
+                    let limit = (next() % 96) as usize;
+                    c.set_limit(limit);
+                }
+                _ => {
+                    let max_e = (next() % 12) as usize;
+                    c.set_max_entries(max_e);
+                }
+            }
+            assert!(c.used_bytes() <= c.max_bytes);
+            if c.max_entries > 0 {
+                assert!(c.len() <= c.max_entries);
+            }
+            let actual_bytes: usize = c.map.values().map(|e| e.bytes).sum();
+            assert_eq!(c.used_bytes(), actual_bytes);
+            assert!(c.order.len() <= c.map.len().saturating_mul(2) + 65);
+        }
+        c.clear();
+        assert_eq!(c.used_bytes(), 0);
+        assert_eq!(c.len(), 0);
+    }
 }

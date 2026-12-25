@@ -167,7 +167,7 @@ struct SlotTexture {
 /// command buffer is submitted), and is reused by the same effect index on later
 /// frames. Intermediate bind groups are invalidated only when sizes, auxiliary
 /// inputs, operation count, or the uniform buffer backing them change.
-type FinalizeBindKey = (usize, usize, usize, u64, usize, u64, usize, u64);
+type FinalizeBindKey = (usize, usize, u64, usize, u64, usize, u64, usize, u64);
 
 #[derive(Default)]
 struct EffectSlot {
@@ -178,6 +178,7 @@ struct EffectSlot {
     clip_tex: Option<SlotTexture>,
     clip_gen: u64,
     aux: Option<SlotTexture>,
+    aux_gen: u64,
     ping_a: Option<SlotTexture>,
     ping_b: Option<SlotTexture>,
     final_tex: Option<SlotTexture>,
@@ -667,9 +668,10 @@ impl EffectEngine {
         };
 
         let aux_owner_slot = if let Some(owner) = shared_aux_owner {
+            debug_assert!(owner < slot_index);
             owner
         } else if has_aux {
-            intermediates_changed |= ensure_slot_texture(
+            let aux_recreated = ensure_slot_texture(
                 device,
                 &mut slot.aux,
                 "ass-gpu-effect-aux",
@@ -678,6 +680,10 @@ impl EffectEngine {
                 wgpu::TextureFormat::Rg8Unorm,
                 wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             );
+            if aux_recreated {
+                slot.aux_gen = slot.aux_gen.wrapping_add(1);
+                intermediates_changed = true;
+            }
             write_aux_into(
                 queue,
                 scratch_aux,
@@ -891,6 +897,11 @@ impl EffectEngine {
             );
         }
 
+        let aux_owner_gen = if aux_owner_slot != usize::MAX {
+            slots[aux_owner_slot].aux_gen
+        } else {
+            0
+        };
         let cutout_owner_gen = if cutout_owner_slot != usize::MAX {
             slots[cutout_owner_slot].cutout_gen
         } else {
@@ -904,6 +915,7 @@ impl EffectEngine {
         let finalize_key = (
             ops.len(),
             aux_owner_slot,
+            aux_owner_gen,
             source_owner_slot,
             source_owner_gen,
             cutout_owner_slot,

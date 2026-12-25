@@ -118,26 +118,33 @@ pub struct GpuVectorFill {
     pub kind: ImageKind,
 }
 
-/// Flatten a `kurbo::BezPath` into closed non-horizontal line segments `[x0, y0, x1, y1]`
-/// shifted by `(tx_x, tx_y)` for GPU non-zero winding fill rasterization.
-pub fn flatten_bezpath_to_segments(
+fn flatten_bezpath_inner(
     path: &BezPath,
     tx_x: f32,
     tx_y: f32,
     tolerance: f64,
+    keep_horizontal: bool,
 ) -> Vec<[f32; 4]> {
     let mut segs = Vec::new();
     let mut start: Option<(f32, f32)> = None;
     let mut cur: Option<(f32, f32)> = None;
     let push_seg = |segs: &mut Vec<[f32; 4]>, a: (f32, f32), b: (f32, f32)| {
-        if (b.1 - a.1).abs() >= 1e-6 && a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite() {
+        let non_degenerate = if keep_horizontal {
+            (b.0 - a.0).abs() >= 1e-6 || (b.1 - a.1).abs() >= 1e-6
+        } else {
+            (b.1 - a.1).abs() >= 1e-6
+        };
+        if non_degenerate && a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite()
+        {
             segs.push([a.0, a.1, b.0, b.1]);
         }
     };
     let tol = tolerance.max(0.05);
     kurbo::flatten(path.iter(), tol, |el| match el {
         PathEl::MoveTo(p) => {
-            if let (Some(c), Some(s)) = (cur, start) {
+            if !keep_horizontal
+                && let (Some(c), Some(s)) = (cur, start)
+            {
                 push_seg(&mut segs, c, s);
             }
             let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
@@ -159,10 +166,23 @@ pub fn flatten_bezpath_to_segments(
         }
         _ => {}
     });
-    if let (Some(c), Some(s)) = (cur, start) {
+    if !keep_horizontal
+        && let (Some(c), Some(s)) = (cur, start)
+    {
         push_seg(&mut segs, c, s);
     }
     segs
+}
+
+/// Flatten a `kurbo::BezPath` into closed non-horizontal line segments `[x0, y0, x1, y1]`
+/// shifted by `(tx_x, tx_y)` for GPU non-zero winding fill rasterization.
+pub fn flatten_bezpath_to_segments(
+    path: &BezPath,
+    tx_x: f32,
+    tx_y: f32,
+    tolerance: f64,
+) -> Vec<[f32; 4]> {
+    flatten_bezpath_inner(path, tx_x, tx_y, tolerance, false)
 }
 
 /// Flatten a `kurbo::BezPath` into line segments `[x0, y0, x1, y1]` shifted by
@@ -176,42 +196,7 @@ pub fn flatten_bezpath_to_stroke_segments(
     tx_y: f32,
     tolerance: f64,
 ) -> Vec<[f32; 4]> {
-    let mut segs = Vec::new();
-    let mut start: Option<(f32, f32)> = None;
-    let mut cur: Option<(f32, f32)> = None;
-    let push_seg = |segs: &mut Vec<[f32; 4]>, a: (f32, f32), b: (f32, f32)| {
-        if a.0.is_finite()
-            && a.1.is_finite()
-            && b.0.is_finite()
-            && b.1.is_finite()
-            && ((b.0 - a.0).abs() >= 1e-6 || (b.1 - a.1).abs() >= 1e-6)
-        {
-            segs.push([a.0, a.1, b.0, b.1]);
-        }
-    };
-    let tol = tolerance.max(0.05);
-    kurbo::flatten(path.iter(), tol, |el| match el {
-        PathEl::MoveTo(p) => {
-            let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
-            start = Some(pt);
-            cur = Some(pt);
-        }
-        PathEl::LineTo(p) => {
-            let pt = (p.x as f32 + tx_x, p.y as f32 + tx_y);
-            if let Some(c) = cur {
-                push_seg(&mut segs, c, pt);
-            }
-            cur = Some(pt);
-        }
-        PathEl::ClosePath => {
-            if let (Some(c), Some(s)) = (cur, start) {
-                push_seg(&mut segs, c, s);
-            }
-            cur = start;
-        }
-        _ => {}
-    });
-    segs
+    flatten_bezpath_inner(path, tx_x, tx_y, tolerance, true)
 }
 
 /// One layer in a GPU-rendered frame, preserving CPU emission order.

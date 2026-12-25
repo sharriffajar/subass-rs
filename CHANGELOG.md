@@ -68,6 +68,22 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **Invariant audit, `aux_gen` resize fix, and code deduplication:**
+  - Fixed a real stale bind-group invariant bug in `ass-gpu/src/effect.rs`:
+    `EffectSlot` tracked `source_gen`/`cutout_gen`/`clip_gen`, but lacked
+    `aux_gen`, so a borrower slot could retain a freed `aux` texture view after
+    its owner slot resized. Added `aux_gen` to `FinalizeBindKey` and
+    `debug_assert!(owner < slot_index)` on shared-slot borrows.
+  - Deduplicated `flatten_bezpath_to_segments` /
+    `flatten_bezpath_to_stroke_segments` in `ass-core/src/raster/gpu.rs` and
+    `fill_bezpath_analytic` / `fill_tiny_skia_analytic` in
+    `ass-core/src/raster/scanline.rs`.
+  - Added deterministic property/invariant tests:
+    `scanline::tests::invariant_winding_symmetry_and_clean_scratch` (64 random
+    polygons across varying sizes, winding reversal, scratch leak, and
+    NaN/Inf) and `cache::tests::byte_lru_invariants_hold_under_churn` (500
+    insert/get/resize/limit ops verifying exact byte accounting, bounds, and
+    order compaction).
 - **Non-UTF-8 encoding auto-detection (`ass-core`):** `decode_script_text`
   now strips UTF-8 BOM, keeps strict UTF-8 as a zero-copy `Cow::Borrowed` fast
   path, and deterministically auto-detects BOM-less `SHIFT_JIS`, `EUC_KR`,
