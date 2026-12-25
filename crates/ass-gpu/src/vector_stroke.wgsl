@@ -1,11 +1,11 @@
-// 8-px row-binned anisotropic round-cap/round-join stroke rasterizer (4x4 = 16 samples/px).
+// 16x16 2D tile-binned anisotropic round-cap/round-join stroke rasterizer (4x4 = 16 samples/px).
 // A point is inside the stroke iff its Euclidean distance to any segment in
 // (1/rx, 1/ry)-scaled space is <= 1.0 (exact Minkowski sum with an ellipse of radii (rx, ry)).
 
 struct VectorUniform {
     // x = width, y = height, z = seg_tex_width, w = band_tex_width
     dims: vec4<u32>,
-    // x = band_height (8), y = num_bands, z = mode (0 = fill, 1 = stroke), w = 0
+    // x = tile_size (16), y = tile_rows, z = mode (1 = stroke), w = tile_cols
     band_info: vec4<u32>,
     // x = rx, y = ry, z = 1/rx, w = 1/ry
     stroke: vec4<f32>,
@@ -36,10 +36,12 @@ fn fs_stroke(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let band_h = params.band_info.x;
-    let band_idx = min(py_i / band_h, params.band_info.y - 1u);
+    let tile_size = params.band_info.x;
+    let tile_x = min(px_i / tile_size, params.band_info.w - 1u);
+    let tile_y = min(py_i / tile_size, params.band_info.y - 1u);
+    let tile_idx = tile_y * params.band_info.w + tile_x;
     let band_tw = params.dims.w;
-    let band_coord = vec2<i32>(i32(band_idx % band_tw), i32(band_idx / band_tw));
+    let band_coord = vec2<i32>(i32(tile_idx % band_tw), i32(tile_idx / band_tw));
     let band_meta = textureLoad(band_tex, band_coord, 0);
     let seg_offset = u32(band_meta.x + 0.5);
     let seg_count = u32(band_meta.y + 0.5);

@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::GpuCompositeError;
 
 const BAND_HEIGHT: u32 = 8;
+const STROKE_TILE_SIZE: u32 = 16;
 const DATA_TEX_WIDTH: u32 = 256;
 
 #[repr(C)]
@@ -35,6 +36,8 @@ pub struct VectorFillRasterizer {
     uniform_buffers: Vec<wgpu::Buffer>,
     scratch_segs: Vec<[f32; 4]>,
     scratch_bands: Vec<[f32; 4]>,
+    scratch_counts: Vec<usize>,
+    scratch_cursors: Vec<usize>,
 }
 
 impl VectorFillRasterizer {
@@ -157,6 +160,8 @@ impl VectorFillRasterizer {
             uniform_buffers: Vec::new(),
             scratch_segs: Vec::new(),
             scratch_bands: Vec::new(),
+            scratch_counts: Vec::new(),
+            scratch_cursors: Vec::new(),
         }
     }
 
@@ -318,7 +323,6 @@ impl VectorFillRasterizer {
         if width == 0 || height == 0 {
             return Err(GpuCompositeError::InvalidTargetSize { width, height });
         }
-        let num_bands = height.div_ceil(BAND_HEIGHT).max(1);
         let max_dim = device.limits().max_texture_dimension_2d;
         let seg_tw = DATA_TEX_WIDTH.min(max_dim).max(1);
         let band_tw = DATA_TEX_WIDTH.min(max_dim).max(1);
@@ -327,35 +331,66 @@ impl VectorFillRasterizer {
             .map(|[x, y]| (x.max(1e-4), y.max(1e-4)))
             .unwrap_or((0.0, 0.0));
 
-        // Bin segments into 8-px horizontal bands (expanding vertically by ±ry for strokes).
-        let mut counts = vec![0usize; num_bands as usize];
+        // 2D 16x16 tile binning for strokes; 1D 8-px row binning for fills.
+        let (bin_size, rows, cols) = if is_stroke {
+            (
+                STROKE_TILE_SIZE,
+                height.div_ceil(STROKE_TILE_SIZE).max(1),
+                width.div_ceil(STROKE_TILE_SIZE).max(1),
+            )
+        } else {
+            (BAND_HEIGHT, height.div_ceil(BAND_HEIGHT).max(1), 1)
+        };
+        let num_bins = rows as usize * cols as usize;
+        self.scratch_counts.clear();
+        self.scratch_counts.resize(num_bins, 0);
+
+        let inv_bin = 1.0 / bin_size as f32;
+        let max_y = height as f32 - f32::EPSILON;
+        let max_x = width as f32 - f32::EPSILON;
         for seg in segments {
             let ymin = seg[1].min(seg[3]) - ry;
             let ymax = seg[1].max(seg[3]) + ry;
             if ymax <= 0.0 || ymin >= height as f32 {
                 continue;
             }
-            if !is_stroke && (seg[3] - seg[1]).abs() < 1e-6 {
-                continue;
-            }
-            let b0 = (ymin.max(0.0) / BAND_HEIGHT as f32).floor() as usize;
-            let b1 =
-                ((ymax.min(height as f32 - f32::EPSILON)) / BAND_HEIGHT as f32).floor() as usize;
-            let b0 = b0.min(num_bands as usize - 1);
-            let b1 = b1.min(num_bands as usize - 1);
-            for c in &mut counts[b0..=b1] {
-                *c += 1;
+            if is_stroke {
+                let xmin = seg[0].min(seg[2]) - rx;
+                let xmax = seg[0].max(seg[2]) + rx;
+                if xmax <= 0.0 || xmin >= width as f32 {
+                    continue;
+                }
+                let r0 = ((ymin.max(0.0) * inv_bin).floor() as usize).min(rows as usize - 1);
+                let r1 = ((ymax.min(max_y) * inv_bin).floor() as usize).min(rows as usize - 1);
+                let c0 = ((xmin.max(0.0) * inv_bin).floor() as usize).min(cols as usize - 1);
+                let c1 = ((xmax.min(max_x) * inv_bin).floor() as usize).min(cols as usize - 1);
+                for r in r0..=r1 {
+                    let row_off = r * cols as usize;
+                    for c in c0..=c1 {
+                        self.scratch_counts[row_off + c] += 1;
+                    }
+                }
+            } else {
+                if (seg[3] - seg[1]).abs() < 1e-6 {
+                    continue;
+                }
+                let r0 = ((ymin.max(0.0) * inv_bin).floor() as usize).min(rows as usize - 1);
+                let r1 = ((ymax.min(max_y) * inv_bin).floor() as usize).min(rows as usize - 1);
+                for cnt in &mut self.scratch_counts[r0..=r1] {
+                    *cnt += 1;
+                }
             }
         }
 
         let mut total_binned = 0usize;
         self.scratch_bands.clear();
-        self.scratch_bands.reserve(num_bands as usize);
-        let mut cursors = Vec::with_capacity(num_bands as usize);
-        for &cnt in &counts {
+        self.scratch_bands.reserve(num_bins);
+        self.scratch_cursors.clear();
+        self.scratch_cursors.reserve(num_bins);
+        for &cnt in &self.scratch_counts {
             self.scratch_bands
                 .push([total_binned as f32, cnt as f32, 0.0, 0.0]);
-            cursors.push(total_binned);
+            self.scratch_cursors.push(total_binned);
             total_binned += cnt;
         }
 
@@ -368,17 +403,35 @@ impl VectorFillRasterizer {
                 if ymax <= 0.0 || ymin >= height as f32 {
                     continue;
                 }
-                if !is_stroke && (seg[3] - seg[1]).abs() < 1e-6 {
-                    continue;
-                }
-                let b0 = (ymin.max(0.0) / BAND_HEIGHT as f32).floor() as usize;
-                let b1 = ((ymax.min(height as f32 - f32::EPSILON)) / BAND_HEIGHT as f32).floor()
-                    as usize;
-                let b0 = b0.min(num_bands as usize - 1);
-                let b1 = b1.min(num_bands as usize - 1);
-                for cursor in &mut cursors[b0..=b1] {
-                    self.scratch_segs[*cursor] = *seg;
-                    *cursor += 1;
+                if is_stroke {
+                    let xmin = seg[0].min(seg[2]) - rx;
+                    let xmax = seg[0].max(seg[2]) + rx;
+                    if xmax <= 0.0 || xmin >= width as f32 {
+                        continue;
+                    }
+                    let r0 = ((ymin.max(0.0) * inv_bin).floor() as usize).min(rows as usize - 1);
+                    let r1 = ((ymax.min(max_y) * inv_bin).floor() as usize).min(rows as usize - 1);
+                    let c0 = ((xmin.max(0.0) * inv_bin).floor() as usize).min(cols as usize - 1);
+                    let c1 = ((xmax.min(max_x) * inv_bin).floor() as usize).min(cols as usize - 1);
+                    for r in r0..=r1 {
+                        let row_off = r * cols as usize;
+                        for c in c0..=c1 {
+                            let idx = row_off + c;
+                            let cursor = self.scratch_cursors[idx];
+                            self.scratch_segs[cursor] = *seg;
+                            self.scratch_cursors[idx] = cursor + 1;
+                        }
+                    }
+                } else {
+                    if (seg[3] - seg[1]).abs() < 1e-6 {
+                        continue;
+                    }
+                    let r0 = ((ymin.max(0.0) * inv_bin).floor() as usize).min(rows as usize - 1);
+                    let r1 = ((ymax.min(max_y) * inv_bin).floor() as usize).min(rows as usize - 1);
+                    for cursor in &mut self.scratch_cursors[r0..=r1] {
+                        self.scratch_segs[*cursor] = *seg;
+                        *cursor += 1;
+                    }
                 }
             }
         }
@@ -454,7 +507,7 @@ impl VectorFillRasterizer {
         };
         let uniform = VectorUniform {
             dims: [width, height, seg_tw, band_tw],
-            band_info: [BAND_HEIGHT, num_bands, u32::from(is_stroke), 0],
+            band_info: [bin_size, rows, u32::from(is_stroke), cols],
             stroke: stroke_vec,
         };
         queue.write_buffer(uniform_buffer, 0, bytemuck::bytes_of(&uniform));

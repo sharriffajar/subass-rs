@@ -169,6 +169,7 @@ struct SlotTexture {
 #[derive(Default)]
 struct EffectSlot {
     source: Option<SlotTexture>,
+    source_gen: u64,
     aux: Option<SlotTexture>,
     ping_a: Option<SlotTexture>,
     ping_b: Option<SlotTexture>,
@@ -177,19 +178,21 @@ struct EffectSlot {
     uniform_buffer: Option<wgpu::Buffer>,
     uniform_capacity: u64,
     blur_bind_groups: Vec<wgpu::BindGroup>,
-    blur_bind_len: Option<usize>,
+    blur_bind_key: Option<(usize, usize, u64)>,
     finalize_bind_group: Option<wgpu::BindGroup>,
-    finalize_bind_key: Option<(usize, usize)>,
+    finalize_bind_key: Option<(usize, usize, usize, u64)>,
 }
 
 impl EffectSlot {
     fn invalidate_intermediate_bind_groups(&mut self) {
         self.blur_bind_groups.clear();
-        self.blur_bind_len = None;
+        self.blur_bind_key = None;
         self.finalize_bind_group = None;
         self.finalize_bind_key = None;
     }
 }
+
+pub(crate) type SourceOwnerEntry = (u32, u32, usize, Option<[u32; 2]>, usize);
 
 pub(crate) struct EffectEngine {
     blur_layout: wgpu::BindGroupLayout,
@@ -206,6 +209,8 @@ pub(crate) struct EffectEngine {
     scratch_uniform: Vec<u8>,
     /// Per-frame `(w, h, cutout_ptr, clip_ptr, owner_slot)` for deduplicating shared `aux` uploads.
     frame_aux_owners: Vec<(u32, u32, usize, usize, usize)>,
+    /// Per-frame `(w, h, segs_ptr, stroke_bits, owner_slot)` for deduplicating vector `source` passes.
+    frame_source_owners: Vec<SourceOwnerEntry>,
     vector: VectorFillRasterizer,
 }
 
@@ -396,12 +401,14 @@ impl EffectEngine {
             scratch_aux: Vec::new(),
             scratch_uniform: Vec::new(),
             frame_aux_owners: Vec::new(),
+            frame_source_owners: Vec::new(),
             vector: VectorFillRasterizer::new(device),
         }
     }
 
     pub(crate) fn begin_frame(&mut self) {
         self.frame_aux_owners.clear();
+        self.frame_source_owners.clear();
     }
 
     pub(crate) fn composite_bind_group(&self, slot_index: usize) -> &wgpu::BindGroup {
@@ -436,6 +443,7 @@ impl EffectEngine {
             scratch_aux,
             scratch_uniform,
             frame_aux_owners,
+            frame_source_owners,
             vector,
         } = self;
         let w = layer.w;
@@ -462,6 +470,21 @@ impl EffectEngine {
         } else {
             None
         };
+        let stroke_bits = layer.source_stroke.map(|[x, y]| [x.to_bits(), y.to_bits()]);
+        let segs_addr = layer
+            .source_segments
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize);
+        let shared_source_owner = if segs_addr != 0 {
+            frame_source_owners
+                .iter()
+                .find(|&&(ow, oh, os, ost, _)| {
+                    ow == w && oh == h && os == segs_addr && ost == stroke_bits
+                })
+                .map(|&(_, _, _, _, owner)| owner)
+        } else {
+            None
+        };
 
         while slots.len() <= slot_index {
             slots.push(EffectSlot::default());
@@ -469,38 +492,48 @@ impl EffectEngine {
         let slot = &mut slots[slot_index];
 
         let mut intermediates_changed = false;
-        intermediates_changed |= ensure_slot_texture(
-            device,
-            &mut slot.source,
-            "ass-gpu-effect-source",
-            w,
-            h,
-            wgpu::TextureFormat::R8Unorm,
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        );
-        if let Some(segs) = layer.source_segments.as_deref() {
-            let source_view = &slot.source.as_ref().expect("source texture").view;
-            let _ = vector.record_into_view_slot(
+        let source_owner_slot = if let Some(owner) = shared_source_owner {
+            owner
+        } else {
+            let source_recreated = ensure_slot_texture(
                 device,
-                queue,
-                encoder,
-                slot_index,
-                source_view,
+                &mut slot.source,
+                "ass-gpu-effect-source",
                 w,
                 h,
-                segs,
-                layer.source_stroke,
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
             );
-        } else {
-            write_r8_into(
-                queue,
-                scratch_r8,
-                &slot.source.as_ref().expect("source texture").texture,
-                layer,
-            );
-        }
+            if source_recreated {
+                slot.source_gen = slot.source_gen.wrapping_add(1);
+                intermediates_changed = true;
+            }
+            if let Some(segs) = layer.source_segments.as_deref() {
+                let source_view = &slot.source.as_ref().expect("source texture").view;
+                let _ = vector.record_into_view_slot(
+                    device,
+                    queue,
+                    encoder,
+                    slot_index,
+                    source_view,
+                    w,
+                    h,
+                    segs,
+                    layer.source_stroke,
+                );
+                frame_source_owners.push((w, h, segs_addr, stroke_bits, slot_index));
+            } else {
+                write_r8_into(
+                    queue,
+                    scratch_r8,
+                    &slot.source.as_ref().expect("source texture").texture,
+                    layer,
+                );
+            }
+            slot_index
+        };
 
         let aux_owner_slot = if let Some(owner) = shared_aux_owner {
             owner
@@ -623,13 +656,35 @@ impl EffectEngine {
             queue.write_buffer(uniform_buffer, 0, &scratch_uniform[..uniform_size as usize]);
         }
 
-        if slot.blur_bind_len != Some(ops.len()) {
-            slot.blur_bind_groups.clear();
+        let source_owner_gen = slots[source_owner_slot].source_gen;
+        let blur_key = (ops.len(), source_owner_slot, source_owner_gen);
+        if slots[slot_index].blur_bind_key != Some(blur_key) {
+            let mut new_bgs = Vec::new();
             if !ops.is_empty() {
-                let source_view = &slot.source.as_ref().expect("source texture").view;
-                let a_view = &slot.ping_a.as_ref().expect("ping a texture").view;
-                let b_view = &slot.ping_b.as_ref().expect("ping b texture").view;
-                let uniform_buffer = slot.uniform_buffer.as_ref().expect("uniform buffer");
+                let (source_view, a_view, b_view, uniform_buffer) =
+                    if source_owner_slot != slot_index {
+                        let (head, tail) = slots.split_at_mut(slot_index);
+                        let owner_src = &head[source_owner_slot]
+                            .source
+                            .as_ref()
+                            .expect("owner source texture")
+                            .view;
+                        let cur = &tail[0];
+                        (
+                            owner_src,
+                            &cur.ping_a.as_ref().expect("ping a texture").view,
+                            &cur.ping_b.as_ref().expect("ping b texture").view,
+                            cur.uniform_buffer.as_ref().expect("uniform buffer"),
+                        )
+                    } else {
+                        let cur = &slots[slot_index];
+                        (
+                            &cur.source.as_ref().expect("source texture").view,
+                            &cur.ping_a.as_ref().expect("ping a texture").view,
+                            &cur.ping_b.as_ref().expect("ping b texture").view,
+                            cur.uniform_buffer.as_ref().expect("uniform buffer"),
+                        )
+                    };
                 let blur_size = wgpu::BufferSize::new(std::mem::size_of::<BlurUniform>() as u64);
                 for index in 0..ops.len() {
                     let input_view: &wgpu::TextureView = if index == 0 {
@@ -657,15 +712,18 @@ impl EffectEngine {
                             },
                         ],
                     });
-                    slot.blur_bind_groups.push(bind_group);
+                    new_bgs.push(bind_group);
                 }
             }
-            slot.blur_bind_len = Some(ops.len());
+            let cur = &mut slots[slot_index];
+            cur.blur_bind_groups = new_bgs;
+            cur.blur_bind_key = Some(blur_key);
         }
 
         for (index, &op) in ops.iter().enumerate() {
-            let a_view = &slot.ping_a.as_ref().expect("ping a texture").view;
-            let b_view = &slot.ping_b.as_ref().expect("ping b texture").view;
+            let cur = &slots[slot_index];
+            let a_view = &cur.ping_a.as_ref().expect("ping a texture").view;
+            let b_view = &cur.ping_b.as_ref().expect("ping b texture").view;
             let target_view = if index % 2 == 0 { a_view } else { b_view };
             let pipeline = match op {
                 BlurOp::Be { .. } => &*blur_be_pipeline,
@@ -677,52 +735,39 @@ impl EffectEngine {
                 "ass-gpu-effect-blur-pass",
                 target_view,
                 pipeline,
-                &slot.blur_bind_groups[index],
+                &cur.blur_bind_groups[index],
             );
         }
 
-        let finalize_key = (ops.len(), aux_owner_slot);
+        let finalize_key = (ops.len(), aux_owner_slot, source_owner_slot, source_owner_gen);
         if slots[slot_index].finalize_bind_key != Some(finalize_key)
             || slots[slot_index].finalize_bind_group.is_none()
         {
-            let (final_source_view, aux_binding, uniform_buffer) = if aux_owner_slot != usize::MAX
-                && aux_owner_slot != slot_index
-            {
-                let (head, tail) = slots.split_at_mut(slot_index);
-                let owner_aux = &head[aux_owner_slot].aux.as_ref().expect("owner aux").view;
-                let cur = &tail[0];
-                let fsv = if ops.is_empty() {
-                    &cur.source.as_ref().expect("source texture").view
-                } else if ops.len() % 2 == 1 {
-                    &cur.ping_a.as_ref().expect("ping a texture").view
+            let (head, tail) = slots.split_at_mut(slot_index);
+            let cur = &tail[0];
+            let final_source_view = if ops.is_empty() {
+                if source_owner_slot != slot_index {
+                    &head[source_owner_slot]
+                        .source
+                        .as_ref()
+                        .expect("owner source texture")
+                        .view
                 } else {
-                    &cur.ping_b.as_ref().expect("ping b texture").view
-                };
-                (
-                    fsv,
-                    owner_aux,
-                    cur.uniform_buffer.as_ref().expect("uniform buffer"),
-                )
+                    &cur.source.as_ref().expect("source texture").view
+                }
+            } else if ops.len() % 2 == 1 {
+                &cur.ping_a.as_ref().expect("ping a texture").view
             } else {
-                let cur = &slots[slot_index];
-                let fsv = if ops.is_empty() {
-                    &cur.source.as_ref().expect("source texture").view
-                } else if ops.len() % 2 == 1 {
-                    &cur.ping_a.as_ref().expect("ping a texture").view
-                } else {
-                    &cur.ping_b.as_ref().expect("ping b texture").view
-                };
-                let aux_view = if has_aux {
-                    &cur.aux.as_ref().expect("aux texture").view
-                } else {
-                    dummy_aux_view
-                };
-                (
-                    fsv,
-                    aux_view,
-                    cur.uniform_buffer.as_ref().expect("uniform buffer"),
-                )
+                &cur.ping_b.as_ref().expect("ping b texture").view
             };
+            let aux_binding = if aux_owner_slot != usize::MAX && aux_owner_slot != slot_index {
+                &head[aux_owner_slot].aux.as_ref().expect("owner aux").view
+            } else if has_aux {
+                &cur.aux.as_ref().expect("aux texture").view
+            } else {
+                dummy_aux_view
+            };
+            let uniform_buffer = cur.uniform_buffer.as_ref().expect("uniform buffer");
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ass-gpu-effect-finalize-bind-group"),
                 layout: finalize_layout,

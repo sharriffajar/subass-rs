@@ -72,18 +72,21 @@ change set.
   `ass-core` adds `flatten_bezpath_to_stroke_segments` (retaining horizontal
   segments) and `GpuEffectLayer::source_stroke: Option<[f32; 2]>`, wiring
   outlines and shadows in `render_gpu_frame_vector` to GPU stroke/fill passes.
-  `ass-gpu` adds `vector_stroke.wgsl` (8-px row binning expanded by `±ry`,
-  4×4 = 16-sample bitmask with early-exit, exact elliptical scaled-space
-  distance `<= 1.0` matching `stroke_path_anisotropic`) and
+  `ass-gpu` adds `vector_stroke.wgsl` (16×16 2D tile binning expanded by
+  `±(rx, ry)`, 4×4 = 16-sample bitmask with early-exit, exact elliptical
+  scaled-space distance `<= 1.0` matching `stroke_path_anisotropic`),
+  reused binning scratch buffers, per-frame vector source deduplication in
+  `EffectEngine` (with `source_gen` resize invalidation), and
   `examples/vector_bench.rs`. Verified on real **Vulkan Tesla T4 (NVIDIA,
   driver `580.82.7.0`)** with `ASS_GPU_REQUIRE_DEVICE=1`: 6/6 unit + 14/14
   `gpu_composite` + 6/6 `gpu_vector_fill` (`anisotropic_stroke` `mean_abs=0.0000,
   max_abs=0`) + 1 doctest passed. Release `vector_bench` uncached end-to-end
-  medians (CPU / M4 / `vec` with CPU prep): `blur_1080p` `9.59 / 5.47 (4.65) /
-  4.16 (2.75) ms`, `shadow_1080p` `15.71 / 13.40 (12.03) / 8.12 (5.68) ms`,
-  `heavy_1080p` `17.09 / 5.32 (4.28) / 4.56 (2.07) ms`, `layered_1080p`
-  `28.34 / 11.71 (10.11) / 12.86 (4.16) ms`, `heavy_4k`
-  `58.54 / 9.22 (6.60) / 12.20 (3.45) ms`.
+  medians (CPU / M4 / `vec` with CPU prep): `blur_1080p` `8.36 / 4.86 (4.12) /
+  3.57 (2.36) ms` (-27% vs M4), `shadow_1080p` `13.22 / 8.15 (7.54) / 6.79 (5.03)
+  ms` (-17% vs M4), `heavy_1080p` `15.11 / 4.96 (3.85) / 3.44 (1.88) ms` (-31%
+  vs M4), `layered_1080p` `24.25 / 11.56 (10.16) / 6.78 (3.77) ms` (-41% vs M4,
+  3.6× faster than CPU), `heavy_4k` `52.22 / 9.02 (6.48) / 7.16 (3.09) ms` (-21%
+  vs M4, 7.3× faster than CPU).
 - **GPU M4 upload & `aux` deduplication optimization:** `GpuEffectLayer`
   now stores `alpha`, `cutout`, and `clip` in `Arc<Vec<u8>>` to eliminate
   per-layer CPU copies when shared across shadow/outline/sweep layers;
