@@ -40,7 +40,7 @@ Legenda:
 
 - [x] **Parity** — 139/139 baris lulus: dialogue min `SSIM_RGB 0.9738`, `bbox_delta_px <= 1`; typesetting min `SSIM_RGB 0.9573`, `bbox_delta_px <= 2`.
 - [x] **Tests** — `ass-core` 40, `ass-capi` 6, `ass-gpu` 6 unit + 14 integration + 1 doctest, `abi_layout` 1; clippy `-D warnings` bersih.
-- [x] **Benchmark cached** — target median + p95 lulus (1080p dialogue dynamic `0.206 ms`, heavy typesetting `2.728 ms`, static `0.000 ms`; 4K `0.568 ms`, `6.535 ms`).
+- [x] **Benchmark cached** — target median + p95 lulus (1080p dialogue dynamic `0.199 ms`, heavy typesetting `2.781 ms`, static `0.000 ms`; 4K `0.560 ms`, `6.424 ms`).
 - [x] **Pure Rust & supply chain** — tanpa `DT_NEEDED`/simbol FreeType, HarfBuzz, FriBidi, Fontconfig; `SONAME libass.so.9`; `dlopen_probe`, smoke test `mpv`/`ffmpeg`, `cargo audit`, dan `cargo deny check` lulus.
 - [x] **Fuzz berbatas** — `fuzz_render` 5.095 eksekusi / 181 s, `fuzz_capi` 3.761 / 181 s, `fuzz_parse` 22.911 / 61 s; nol crash/OOM.
 

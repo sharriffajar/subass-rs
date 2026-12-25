@@ -77,6 +77,15 @@ change set.
   medians improved to `0.206 ms` (`dialogue_dynamic` 1080p), `0.568 ms`
   (`dialogue_dynamic_4k`), `2.728 ms` (`typesetting` 1080p), and `6.535 ms`
   (`typeset_4k`).
+- **Cached-glyph compose & emit fast path:** `GlyphCacheLayout::compose_region`
+  uses `copy_from_slice` for the first non-empty glyph (avoiding read-modify-write
+  `max` against zeros); `finalize_and_emit` skips zero pixels during opacity
+  scaling and fuses the non-zero scan; `finalize_and_emit_shifted` crops shadows
+  directly into the screen-clipped canvas without an extra full-canvas copy.
+  Cached medians: `dialogue_dynamic` 1080p `0.199 ms`, `dialogue_dynamic_4k`
+  `0.560 ms` (p95 `0.994 → 0.621 ms`), `typeset_4k` `6.424 ms`. (`vec![0u8; len]`
+  was benchmarked and reverted because glibc `mmap`/page-fault overhead
+  regressed 1080p `dialogue_dynamic` to `0.303 ms`.)
 - Complete `YCbCr Matrix` metadata parsing and `ASS_Track.YCbCrMatrix` ABI
   mapping (`Default`, `Unknown`, `None`, TV/PC 601/709, SMPTE 240M, FCC), with
   parser and C API round-trip tests.

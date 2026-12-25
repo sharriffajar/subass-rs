@@ -157,22 +157,117 @@ fn finalize_and_emit(
     };
     if ev.opacity < 0.9999 {
         let op = ev.opacity.clamp(0.0, 1.0);
+        let mut any = false;
         for a in &mut cropped {
-            *a = (*a as f32 * op + 0.5) as u8;
+            let v = *a;
+            if v != 0 {
+                let nv = (v as f32 * op + 0.5) as u8;
+                *a = nv;
+                any |= nv != 0;
+            }
+        }
+        if !any {
+            return;
+        }
+    } else if !cropped.iter().any(|&a| a > 0) {
+        return;
+    }
+    out.push(RenderedImage {
+        x: cx0,
+        y: cy0,
+        w: cw,
+        h: ch,
+        stride: cw as usize,
+        alpha: std::sync::Arc::new(cropped),
+        color,
+        kind,
+    });
+}
+
+/// Emit a copy of `src` shifted by `(sx, sy)` within `[x0, x0 + w) x [y0, y0 + h)` while
+/// cropping straight to `[0, frame_w) x [0, frame_h)` and fusing opacity + non-zero checks.
+#[allow(clippy::too_many_arguments)]
+fn finalize_and_emit_shifted(
+    out: &mut Vec<RenderedImage>,
+    src: &[u8],
+    x0: i32,
+    y0: i32,
+    w: u32,
+    h: u32,
+    sx: i32,
+    sy: i32,
+    color: u32,
+    kind: ImageKind,
+    ev: &PositionedEvent,
+    cfg: &RenderConfig,
+) {
+    if (color & 0xFF) >= 0xFF || w == 0 || h == 0 || ev.opacity <= 0.0 {
+        return;
+    }
+    let cx0 = x0.max(0);
+    let cy0 = y0.max(0);
+    let cx1 = x0.saturating_add(w as i32).min(cfg.frame_w as i32);
+    let cy1 = y0.saturating_add(h as i32).min(cfg.frame_h as i32);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let cw = (cx1 - cx0) as u32;
+    let ch = (cy1 - cy0) as u32;
+    let cwu = cw as usize;
+    let Some(mut cropped) = alloc_zero_vec(cwu.saturating_mul(ch as usize)) else {
+        return;
+    };
+    let wu = w as usize;
+    let hi = h as i32;
+    let wi = w as i32;
+    let off_x = cx0 - x0;
+    let off_y = cy0 - y0;
+    for row in 0..ch as i32 {
+        let dr = off_y + row;
+        let sr = dr - sy;
+        if sr < 0 || sr >= hi {
+            continue;
+        }
+        let sc_start = (off_x - sx).max(0);
+        let sc_end = (off_x + cwu as i32 - sx).min(wi);
+        if sc_end > sc_start {
+            let len = (sc_end - sc_start) as usize;
+            let dc = (sc_start + sx - off_x) as usize;
+            let src_start = sr as usize * wu + sc_start as usize;
+            let dst_start = row as usize * cwu + dc;
+            cropped[dst_start..dst_start + len].copy_from_slice(&src[src_start..src_start + len]);
         }
     }
-    if cropped.iter().any(|&a| a > 0) {
-        out.push(RenderedImage {
-            x: cx0,
-            y: cy0,
-            w: cw,
-            h: ch,
-            stride: cw as usize,
-            alpha: std::sync::Arc::new(cropped),
-            color,
-            kind,
-        });
+    if let Some(clip) = &ev.clip {
+        apply_clip(clip, cx0, cy0, cw, ch, &mut cropped);
     }
+    if ev.opacity < 0.9999 {
+        let op = ev.opacity.clamp(0.0, 1.0);
+        let mut any = false;
+        for a in &mut cropped {
+            let v = *a;
+            if v != 0 {
+                let nv = (v as f32 * op + 0.5) as u8;
+                *a = nv;
+                any |= nv != 0;
+            }
+        }
+        if !any {
+            return;
+        }
+    } else if !cropped.iter().any(|&a| a > 0) {
+        return;
+    }
+    out.push(RenderedImage {
+        x: cx0,
+        y: cy0,
+        w: cw,
+        h: ch,
+        stride: cwu,
+        alpha: std::sync::Arc::new(cropped),
+        color,
+        kind,
+    });
 }
 
 fn rasterize_line_boxes(
@@ -538,7 +633,7 @@ fn glyph_mask(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn composite_glyph_mask(
+fn composite_glyph_mask_inner(
     buf: &mut [u8],
     w: usize,
     h: usize,
@@ -547,9 +642,10 @@ fn composite_glyph_mask(
     mask: &GlyphMask,
     ix: i32,
     iy: i32,
-) {
+    overwrite: bool,
+) -> bool {
     if mask.w == 0 || mask.h == 0 {
-        return;
+        return false;
     }
     let mw = mask.w as i32;
     let mh = mask.h as i32;
@@ -560,23 +656,49 @@ fn composite_glyph_mask(
     let cx1 = (dx + mw).min(x0 + w as i32);
     let cy1 = (dy + mh).min(y0 + h as i32);
     if cx1 <= cx0 || cy1 <= cy0 {
-        return;
+        return false;
     }
     let len = (cx1 - cx0) as usize;
     let src_x = (cx0 - dx) as usize;
     let dst_x = (cx0 - x0) as usize;
     let mw_u = mask.w as usize;
-    for row in 0..(cy1 - cy0) as usize {
-        let sy = (cy0 - dy) as usize + row;
-        let dyi = (cy0 - y0) as usize + row;
-        let sstart = sy * mw_u + src_x;
-        let srow = &mask.alpha[sstart..sstart + len];
-        let dstart = dyi * w + dst_x;
-        let drow = &mut buf[dstart..dstart + len];
-        for (d, &s) in drow.iter_mut().zip(srow) {
-            *d = (*d).max(s);
+    if overwrite {
+        for row in 0..(cy1 - cy0) as usize {
+            let sy = (cy0 - dy) as usize + row;
+            let dyi = (cy0 - y0) as usize + row;
+            let sstart = sy * mw_u + src_x;
+            let srow = &mask.alpha[sstart..sstart + len];
+            let dstart = dyi * w + dst_x;
+            buf[dstart..dstart + len].copy_from_slice(srow);
+        }
+    } else {
+        for row in 0..(cy1 - cy0) as usize {
+            let sy = (cy0 - dy) as usize + row;
+            let dyi = (cy0 - y0) as usize + row;
+            let sstart = sy * mw_u + src_x;
+            let srow = &mask.alpha[sstart..sstart + len];
+            let dstart = dyi * w + dst_x;
+            let drow = &mut buf[dstart..dstart + len];
+            for (d, &s) in drow.iter_mut().zip(srow) {
+                *d = (*d).max(s);
+            }
         }
     }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_glyph_mask(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    mask: &GlyphMask,
+    ix: i32,
+    iy: i32,
+) {
+    composite_glyph_mask_inner(buf, w, h, x0, y0, mask, ix, iy, false);
 }
 
 struct CachedGlyph {
@@ -629,6 +751,7 @@ impl GlyphCacheLayout {
         h: u32,
     ) -> Option<Vec<u8>> {
         let mut buf = alloc_zero_vec(w as usize * h as usize)?;
+        let mut first = true;
         for &i in indices {
             let d = &self.cached[i];
             let mask = if use_outline {
@@ -636,8 +759,20 @@ impl GlyphCacheLayout {
             } else {
                 Some(&d.fill)
             };
-            if let Some(m) = mask {
-                composite_glyph_mask(&mut buf, w as usize, h as usize, x0, y0, m, d.ix, d.iy);
+            if let Some(m) = mask
+                && composite_glyph_mask_inner(
+                    &mut buf,
+                    w as usize,
+                    h as usize,
+                    x0,
+                    y0,
+                    m,
+                    d.ix,
+                    d.iy,
+                    first,
+                )
+            {
+                first = false;
             }
         }
         Some(buf)
@@ -1003,8 +1138,6 @@ fn rasterize_event_glyph_cached(
     let y0 = layout.y0;
     let w = layout.w;
     let h = layout.h;
-    let wu = w as usize;
-    let buf_len = layout.len();
 
     let mut fill_all_buf: Option<Vec<u8>> = if layout.outline_groups.is_empty() {
         None
@@ -1047,28 +1180,20 @@ fn rasterize_event_glyph_cached(
             owned_src = b;
             owned_src.as_slice()
         };
-        let Some(mut buf) = alloc_zero_vec(buf_len) else {
-            return false;
-        };
-        let hi = h as i32;
-        let wi = w as i32;
-        for row in 0..hi {
-            let sr = row - sy;
-            if sr < 0 || sr >= hi {
-                continue;
-            }
-            let src_row = sr as usize * wu;
-            let dst_row = row as usize * wu;
-            let (c_start, c_end) = (sx.max(0), (wi + sx).min(wi));
-            if c_end > c_start {
-                let len = (c_end - c_start) as usize;
-                let sc = (c_start - sx) as usize;
-                let dc = c_start as usize;
-                buf[dst_row + dc..dst_row + dc + len]
-                    .copy_from_slice(&src_buf[src_row + sc..src_row + sc + len]);
-            }
-        }
-        finalize_and_emit(out, x0, y0, w, h, buf, *color, ImageKind::Shadow, ev, cfg);
+        finalize_and_emit_shifted(
+            out,
+            src_buf,
+            x0,
+            y0,
+            w,
+            h,
+            sx,
+            sy,
+            *color,
+            ImageKind::Shadow,
+            ev,
+            cfg,
+        );
     }
 
     // 2. Outline layers (1) with fill coverage subtraction.
