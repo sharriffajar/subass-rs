@@ -74,7 +74,7 @@ pub(crate) fn render_html_report(rows: &[ReportRow], save_all: bool) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>subass-rs Parity Heatmap</title>
+<title>subrs Parity Heatmap</title>
 <style>
   :root {{
     color-scheme: dark;
@@ -119,7 +119,7 @@ pub(crate) fn render_html_report(rows: &[ReportRow], save_all: bool) -> String {
 </style>
 </head>
 <body>
-  <h1>subass-rs Parity Heatmap</h1>
+  <h1>subrs Parity Heatmap</h1>
   <div class="sub">Comparison vs system <code>libass.so.9</code> · click any heatmap tile or row with a diff PNG to inspect.</div>
   <div class="kpis">
     <div class="kpi"><div class="label">Total Rows</div><div class="val">{total}</div></div>

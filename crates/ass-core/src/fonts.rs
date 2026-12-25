@@ -619,12 +619,12 @@ fn font_index_cache_path() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return Some(PathBuf::from(xdg).join("subass-rs/font_index_v1.tsv"));
+        return Some(PathBuf::from(xdg).join("subrs/font_index_v1.tsv"));
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
-        return Some(PathBuf::from(home).join(".cache/subass-rs/font_index_v1.tsv"));
+        return Some(PathBuf::from(home).join(".cache/subrs/font_index_v1.tsv"));
     }
     None
 }

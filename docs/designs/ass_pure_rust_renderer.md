@@ -46,7 +46,7 @@ Item berikut sengaja berada di luar cakupan v1.0 dan ditunda ke v1.1+:
 *   Backend GPU penuh (`vello`/`vello_cpu` atau rasterizer GPU) — pasca-`v0.1.0`, `crates/ass-gpu` sudah menyediakan compositing layer `RenderedImage`, ekspor `wgpu::Texture`, dan pipeline efek GPU untuk `\be`/`\blur`/shadow/cutout/clip/opacity/line-box/karaoke sweep; rasterisasi vektor/fill/stroke/geometri dan mask mentah glyph/drawing masih CPU dan tetap ditunda.
 *   Custom CPU scanline rasterizer dan intrinsik SIMD manual (AVX2 / NEON).
 *   4-tier LRU cache dan *composite frame cache* multi-frame (hanya menyimpan hasil 1 frame sebelumnya untuk `detect_change == 0`).
-*   Transformasi warna berbasis `YCbCr Matrix` di dalam renderer — `libass` sendiri mengeluarkan `ASS_Image.color` RGB dan mengekspos matriks sebagai metadata; `subass-rs` memparse seluruh nilai `YCbCr Matrix` (Default/Unknown/None/TV-PC 601/709/240M/FCC) ke `ASS_Track.YCbCrMatrix` tanpa mengubah warna RGB.
+*   Transformasi warna berbasis `YCbCr Matrix` di dalam renderer — `libass` sendiri mengeluarkan `ASS_Image.color` RGB dan mengekspos matriks sebagai metadata; `subrs` memparse seluruh nilai `YCbCr Matrix` (Default/Unknown/None/TV-PC 601/709/240M/FCC) ke `ASS_Track.YCbCrMatrix` tanpa mengubah warna RGB.
 *   *Boolean path union* analitik untuk kontur stroke.
 *   Paritas piksel identik *faux bold* / *faux italic* terhadap FreeType.
 *   HTML heatmap interaktif dan kampanye fuzzing 10 juta iterasi sebagai syarat rilis (corpus 100+ fixture dan kampanye fuzz berbatas sudah dijalankan pasca-`v0.1.0`).

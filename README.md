@@ -1,4 +1,4 @@
-# subass-rs
+# subrs
 
 Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in `libass.so.9` ABI compatibility for `mpv` and FFmpeg.
 

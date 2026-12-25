@@ -44,7 +44,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          PKG="subass-rs-${{ github.ref_name }}-${{ matrix.name }}"
+          PKG="subrs-${{ github.ref_name }}-${{ matrix.name }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/libass_capi.so" "dist/${PKG}/libass.so.9"
           ln -s libass.so.9 "dist/${PKG}/libass.so"
@@ -56,7 +56,7 @@ jobs:
         if: matrix.os == 'macos-latest'
         shell: bash
         run: |
-          PKG="subass-rs-${{ github.ref_name }}-${{ matrix.name }}"
+          PKG="subrs-${{ github.ref_name }}-${{ matrix.name }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/libass_capi.dylib" "dist/${PKG}/libass.9.dylib"
           ln -s libass.9.dylib "dist/${PKG}/libass.dylib"
@@ -68,7 +68,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $pkg = "subass-rs-${{ github.ref_name }}-${{ matrix.name }}"
+          $pkg = "subrs-${{ github.ref_name }}-${{ matrix.name }}"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/ass_capi.dll" "dist/$pkg/libass-9.dll"
           Copy-Item "LICENSE-MIT","LICENSE-APACHE","README.md" "dist/$pkg/"
@@ -92,12 +92,12 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum subass-rs-* > SHA256SUMS.txt
+          sha256sum subrs-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attach assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/subass-rs-*
+            dist/subrs-*
             dist/SHA256SUMS.txt

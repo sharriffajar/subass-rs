@@ -1,4 +1,4 @@
-# Roadmap subass-rs
+# Roadmap subrs
 
 Status per 2026-12-25. Versi workspace `0.2.0` (tag `v0.2.0`).
 

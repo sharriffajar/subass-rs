@@ -35,7 +35,7 @@ pub fn run_bench(fixtures_dir: &Path, cache_enabled: bool, category_filter: Opti
     ];
 
     println!(
-        "=== subass-rs bench (single-thread release, cache_enabled={cache_enabled}) ==="
+        "=== subrs bench (single-thread release, cache_enabled={cache_enabled}) ==="
     );
     let mut all_ok = true;
     for (cat, group, file, w, h, t_ms, static_repeat, target_ms) in cases {
