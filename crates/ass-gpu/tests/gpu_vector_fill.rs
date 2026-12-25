@@ -514,8 +514,9 @@ fn render_gpu_frame_vector_fixtures_match_cpu_reference() {
             "real fixtures should emit at least one vector-filled GPU effect layer"
         );
 
-        // Synthetic drawing with blur + clip + opacity and karaoke sweep (\kf).
-        let synthetics: [(&str, &[u8], i64); 2] = [
+        // Synthetic drawing with blur + clip + opacity, karaoke sweep (\kf),
+        // and vector \clip / \iclip shapes.
+        let synthetics: [(&str, &[u8], i64); 4] = [
             (
                 "drawing_blur_clip_opacity",
                 b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,48,&H33FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,3,5,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(100,100)\\blur2.5\\clip(80,80,420,260)\\alpha&H20&\\p1}m 0 0 l 240 0 280 80 120 140 0 100{\\p0}\n",
@@ -525,6 +526,16 @@ fn render_gpu_frame_vector_fixtures_match_cpu_reference() {
                 "karaoke_kf_sweep_blur",
                 b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,64,&H0020D0FF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,5,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\blur1.5}{\\kf100}Hello {\\kf100}World!\n",
                 1200,
+            ),
+            (
+                "vector_clip_diamond",
+                b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,72,&H00FFFFFF,&H000000FF,&H000000FF,&H80000000,1,0,0,0,100,100,0,0,1,3,2,5,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,360)\\blur1.0\\clip(m 640 280 l 760 360 640 440 520 360)}CLIP ME\n",
+                1000,
+            ),
+            (
+                "vector_iclip_diamond",
+                b"[Script Info]\nPlayResX: 1280\nPlayResY: 720\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Liberation Sans,72,&H00FFFFFF,&H000000FF,&H000000FF,&H80000000,1,0,0,0,100,100,0,0,1,3,2,5,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,360)\\blur1.0\\iclip(m 640 310 l 720 360 640 410 560 360)}ICLIP ME\n",
+                1000,
             ),
         ];
         for (name, bytes, t) in synthetics {

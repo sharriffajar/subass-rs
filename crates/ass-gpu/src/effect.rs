@@ -167,12 +167,16 @@ struct SlotTexture {
 /// command buffer is submitted), and is reused by the same effect index on later
 /// frames. Intermediate bind groups are invalidated only when sizes, auxiliary
 /// inputs, operation count, or the uniform buffer backing them change.
+type FinalizeBindKey = (usize, usize, usize, u64, usize, u64, usize, u64);
+
 #[derive(Default)]
 struct EffectSlot {
     source: Option<SlotTexture>,
     source_gen: u64,
     cutout_tex: Option<SlotTexture>,
     cutout_gen: u64,
+    clip_tex: Option<SlotTexture>,
+    clip_gen: u64,
     aux: Option<SlotTexture>,
     ping_a: Option<SlotTexture>,
     ping_b: Option<SlotTexture>,
@@ -183,7 +187,7 @@ struct EffectSlot {
     blur_bind_groups: Vec<wgpu::BindGroup>,
     blur_bind_key: Option<(usize, usize, u64)>,
     finalize_bind_group: Option<wgpu::BindGroup>,
-    finalize_bind_key: Option<(usize, usize, usize, u64, usize, u64)>,
+    finalize_bind_key: Option<FinalizeBindKey>,
 }
 
 impl EffectSlot {
@@ -197,6 +201,7 @@ impl EffectSlot {
 
 pub(crate) type SourceOwnerEntry = (u32, u32, usize, Option<[u32; 2]>, usize);
 type CutoutOwnerEntry = (u32, u32, usize, usize);
+type ClipOwnerEntry = (u32, u32, usize, usize);
 
 pub(crate) struct EffectEngine {
     blur_layout: wgpu::BindGroupLayout,
@@ -217,6 +222,8 @@ pub(crate) struct EffectEngine {
     frame_source_owners: Vec<SourceOwnerEntry>,
     /// Per-frame `(w, h, cutout_segs_ptr, owner_slot)` for deduplicating GPU `cutout` passes.
     frame_cutout_owners: Vec<CutoutOwnerEntry>,
+    /// Per-frame `(w, h, clip_segs_ptr, owner_slot)` for deduplicating GPU vector `clip` passes.
+    frame_clip_owners: Vec<ClipOwnerEntry>,
     vector: VectorFillRasterizer,
 }
 
@@ -298,6 +305,16 @@ impl EffectEngine {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -419,6 +436,7 @@ impl EffectEngine {
             frame_aux_owners: Vec::new(),
             frame_source_owners: Vec::new(),
             frame_cutout_owners: Vec::new(),
+            frame_clip_owners: Vec::new(),
             vector: VectorFillRasterizer::new(device),
         }
     }
@@ -427,6 +445,7 @@ impl EffectEngine {
         self.frame_aux_owners.clear();
         self.frame_source_owners.clear();
         self.frame_cutout_owners.clear();
+        self.frame_clip_owners.clear();
     }
 
     pub(crate) fn composite_bind_group(&self, slot_index: usize) -> &wgpu::BindGroup {
@@ -463,6 +482,7 @@ impl EffectEngine {
             frame_aux_owners,
             frame_source_owners,
             frame_cutout_owners,
+            frame_clip_owners,
             vector,
         } = self;
         let w = layer.w;
@@ -516,6 +536,18 @@ impl EffectEngine {
         } else {
             None
         };
+        let clip_segs_addr = layer
+            .clip_segments
+            .as_ref()
+            .map_or(0, |a| std::sync::Arc::as_ptr(a) as usize);
+        let shared_clip_owner = if clip_segs_addr != 0 {
+            frame_clip_owners
+                .iter()
+                .find(|&&(ow, oh, oc, _)| ow == w && oh == h && oc == clip_segs_addr)
+                .map(|&(_, _, _, owner)| owner)
+        } else {
+            None
+        };
 
         while slots.len() <= slot_index {
             slots.push(EffectSlot::default());
@@ -547,7 +579,7 @@ impl EffectEngine {
                     device,
                     queue,
                     encoder,
-                    slot_index * 2,
+                    slot_index * 3,
                     source_view,
                     w,
                     h,
@@ -587,7 +619,7 @@ impl EffectEngine {
                 device,
                 queue,
                 encoder,
-                slot_index * 2 + 1,
+                slot_index * 3 + 1,
                 cutout_view,
                 w,
                 h,
@@ -595,6 +627,40 @@ impl EffectEngine {
                 None,
             );
             frame_cutout_owners.push((w, h, cutout_segs_addr, slot_index));
+            slot_index
+        } else {
+            usize::MAX
+        };
+
+        let clip_owner_slot = if let Some(owner) = shared_clip_owner {
+            owner
+        } else if let Some(segs) = layer.clip_segments.as_deref() {
+            let clip_recreated = ensure_slot_texture(
+                device,
+                &mut slot.clip_tex,
+                "ass-gpu-effect-clip",
+                w,
+                h,
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            if clip_recreated {
+                slot.clip_gen = slot.clip_gen.wrapping_add(1);
+                intermediates_changed = true;
+            }
+            let clip_view = &slot.clip_tex.as_ref().expect("clip texture").view;
+            let _ = vector.record_into_view_slot(
+                device,
+                queue,
+                encoder,
+                slot_index * 3 + 2,
+                clip_view,
+                w,
+                h,
+                segs,
+                None,
+            );
+            frame_clip_owners.push((w, h, clip_segs_addr, slot_index));
             slot_index
         } else {
             usize::MAX
@@ -692,6 +758,7 @@ impl EffectEngine {
         }
         let sweep = layer.sweep;
         let has_gpu_cutout = layer.cutout_segments.is_some();
+        let has_gpu_clip = layer.clip_segments.is_some();
         let mut flags = i32::from(has_cutout) | (i32::from(has_clip) << 1);
         if let Some(sweep) = sweep {
             flags |= 4;
@@ -714,6 +781,12 @@ impl EffectEngine {
         } else {
             [0.0; 4]
         };
+        if has_gpu_clip {
+            flags |= 256;
+            if layer.clip_inverse {
+                flags |= 512;
+            }
+        }
         let finalize_uniform = FinalizeUniform {
             shift_flags: [layer.offset_x, layer.offset_y, flags, 0],
             opacity_scale: [
@@ -823,6 +896,11 @@ impl EffectEngine {
         } else {
             0
         };
+        let clip_owner_gen = if clip_owner_slot != usize::MAX {
+            slots[clip_owner_slot].clip_gen
+        } else {
+            0
+        };
         let finalize_key = (
             ops.len(),
             aux_owner_slot,
@@ -830,6 +908,8 @@ impl EffectEngine {
             source_owner_gen,
             cutout_owner_slot,
             cutout_owner_gen,
+            clip_owner_slot,
+            clip_owner_gen,
         );
         if slots[slot_index].finalize_bind_key != Some(finalize_key)
             || slots[slot_index].finalize_bind_group.is_none()
@@ -871,6 +951,18 @@ impl EffectEngine {
                 } else {
                     dummy_aux_view
                 };
+            let clip_binding: &wgpu::TextureView =
+                if clip_owner_slot != usize::MAX && clip_owner_slot != slot_index {
+                    &head[clip_owner_slot]
+                        .clip_tex
+                        .as_ref()
+                        .expect("owner clip")
+                        .view
+                } else if has_gpu_clip {
+                    &cur.clip_tex.as_ref().expect("clip texture").view
+                } else {
+                    dummy_aux_view
+                };
             let uniform_buffer = cur.uniform_buffer.as_ref().expect("uniform buffer");
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ass-gpu-effect-finalize-bind-group"),
@@ -897,6 +989,10 @@ impl EffectEngine {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::TextureView(cutout_binding),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(clip_binding),
                     },
                 ],
             });

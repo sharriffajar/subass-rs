@@ -68,6 +68,28 @@ change set.
   `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
   `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
   vs `tiny-skia` 4-row AA).
+- **GPU vector `\clip`/`\iclip` + 16×8 2D tile-binned `vector_fill.wgsl` (`ass-gpu` milestone 6b):**
+  `ass-core` adds `GpuEffectLayer::{clip_segments, clip_inverse}` so vector
+  `\clip`/`\iclip` shapes are flattened and rasterized on the GPU instead of
+  CPU `Mask::fill_path`. `ass-gpu` adds `@binding(4) clip_tex` (deduplicated per
+  frame with `clip_gen` resize invalidation) to `finalize.wgsl`, uses disjoint
+  vector slots (`slot_index * 3 + {0,1,2}`), and upgrades `vector_fill.wgsl` to
+  16×8 2D tile binning with O(1) prefix-sum `base_winding` folding for
+  full-height segments strictly to the left. Verified on real **Vulkan Tesla T4
+  (NVIDIA, driver `580.82.7.0`)** with `ASS_GPU_REQUIRE_DEVICE=1`: 6/6 unit +
+  14/14 `gpu_composite` + 6/6 `gpu_vector_fill` (incl. `vector_clip_diamond`
+  `mean_abs=0.0109`, `vector_iclip_diamond` `mean_abs=0.0133`) + 1 doctest
+  passed. Release `vector_bench` beats M4 and CPU on **10/10** rows:
+  - **Uncached** (CPU / M4 / `vec` prep CPU): `blur_1080p` `9.11 / 5.10 (4.28) / 3.36 (1.46) ms`,
+    `shadow_1080p` `14.99 / 8.52 (7.89) / 6.56 (4.52) ms`,
+    `heavy_1080p` `17.77 / 5.33 (4.26) / 3.36 (1.20) ms`,
+    `layered_1080p` `26.17 / 10.75 (9.38) / 6.62 (2.22) ms`,
+    `heavy_4k` `59.23 / 8.62 (6.25) / 6.51 (1.63) ms` (**9.1× CPU**).
+  - **Cached** (CPU / M4 / `vec` prep CPU): `blur_1080p` `7.13 / 6.96 (5.95) / 3.79 (1.68) ms`,
+    `shadow_1080p` `11.29 / 0.91 (0.27) / 0.89 (0.26) ms`,
+    `heavy_1080p` `17.16 / 3.63 (2.56) / 2.07 (0.51) ms`,
+    `layered_1080p` `22.07 / 11.58 (10.21) / 5.73 (2.34) ms`,
+    `heavy_4k` `63.26 / 7.45 (4.61) / 5.84 (0.95) ms` (**10.8× CPU**).
 - **GPU outline cutout & analytic rect clip + cached `vector_bench` (`ass-gpu` milestone 6):**
   `ass-core` adds `GpuRectClip`, `GpuEffectLayer::{cutout_segments, clip_rect}`
   to eliminate CPU `fill_all_mask` rasterization/upload and CPU rectangular
