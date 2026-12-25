@@ -2,12 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-25
 
-Post-`0.1.0` roadmap items #4–#9 plus the optional GPU compositing/texture
-export and deferred blur/shadow/line-box/karaoke effect milestones. The workspace
-version remains `0.1.0`; no version bump, tag, or release is included in this
-change set.
+Major release covering post-`0.1.0` roadmap items #4–#9, the optional `ass-gpu`
+crate (milestones 1–6b), the pure-Rust analytic CPU scanline rasterizer, 4-tier
+LRU `CompositeCache`, non-UTF-8 encoding auto-detection, interactive HTML diff
+heatmap, and invariant fixes/tests.
 
 ### Added
 

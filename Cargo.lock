@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "ass-capi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ass-core",
  "libc",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ass-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "harfrust",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "ass-diff-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ass-capi",
  "ass-core",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "ass-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ass-core",
  "bytemuck",

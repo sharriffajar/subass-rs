@@ -1,6 +1,6 @@
 # Roadmap subass-rs
 
-Status per 2026-12-25. Versi workspace tetap `0.1.0` (tag `v0.1.0`).
+Status per 2026-12-25. Versi workspace `0.2.0` (tag `v0.2.0`).
 
 Legenda:
 
@@ -52,7 +52,7 @@ Legenda:
 
 ## Prioritas dekat (kandidat `v0.2.0`)
 
-- [ ] **Release gate & rilis `v0.2.0`** — jalankan ulang full gate (`abi_layout`, `dlopen_probe`, `cargo audit`/`deny`, smoke `mpv`/`ffmpeg`, cek `gpu_vector_fill` di Vulkan Tesla T4 pasca-scanline CPU), lalu bump versi & buat tag/release saat disetujui.
+- [x] **Release gate & rilis `v0.2.0`** — `abi_layout`, `SONAME libass.so.9`, simbol/link bebas C font/shaping & `wgpu`, `cargo audit`, `cargo deny check`, smoke test `mpv`/`ffmpeg`, `ass-core` 47/47, `ass-capi` 6/6, `ass-gpu` 6 unit + 14 `gpu_composite` + 6 `gpu_vector_fill` + 1 doctest, parity **139/139** (`dialogue` min `0.9746`, `typesetting` `0.9574`). *(Catatan: pasca-scanline CPU & fix `aux_gen`, `gpu_vector_fill` diverifikasi lokal di `Gl llvmpipe`.)*
 - [x] **Auto-deteksi encoding non-UTF-8** tanpa argumen `codepage` eksplisit (`SHIFT_JIS`, `EUC_KR`, `GBK`, `BIG5`, `WINDOWS_1252` via `encoding_rs`, UTF-8/ASCII tetap zero-copy fast path; terverifikasi unit test `auto_detects_non_utf8_without_codepage`).
 - [x] **HTML heatmap interaktif** untuk `ass-diff-test` (`target/diff/report.html` self-contained dari `crates/ass-diff-test/src/html.rs`: KPI cards, filter kategori/status, pencarian, sorting, grid heatmap SSIM, dan preview modal diff PNG).
 

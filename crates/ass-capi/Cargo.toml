@@ -10,5 +10,5 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ass-core = { path = "../ass-core", version = "0.1.0" }
+ass-core = { path = "../ass-core", version = "0.2.0" }
 libc.workspace = true
