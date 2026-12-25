@@ -179,7 +179,7 @@ fn rasterize_cached_glyph_event_gpu(
         }));
     }
 
-    // 2. Outline layers (1) with fill coverage subtraction.
+    // 2. Outline layers (1): defer cutout subtraction, clip, and opacity to the GPU.
     let mut fill_all_buf: Option<Vec<u8>> = if layout.outline_groups.is_empty() {
         None
     } else {
@@ -188,17 +188,62 @@ fn rasterize_cached_glyph_event_gpu(
         };
         Some(buf)
     };
-    for (okey, mut buf) in rendered_outlines {
+    let needs_gpu_finalize = ev.clip.is_some() || ev.opacity < 0.9999;
+    for (okey, buf) in rendered_outlines {
         let color = okey.0;
-        if (color & 0xFF) >= 0xFF {
+        if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 {
             continue;
         }
-        if let Some(fill_all_data) = fill_all_buf.as_deref() {
-            for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
-                *oa = oa.saturating_sub(fa);
-            }
+        if !buf.iter().any(|&a| a > 0) {
+            continue;
         }
-        if buf.iter().any(|&a| a > 0) {
+        out.push(GpuLayer::Effect(GpuEffectLayer {
+            x: x0,
+            y: y0,
+            w,
+            h,
+            stride: w as usize,
+            alpha: buf,
+            cutout: fill_all_buf.clone(),
+            clip: clip_buf.clone(),
+            color,
+            kind: ImageKind::Outline,
+            blur_be: 0,
+            blur_sigma: 0.0,
+            offset_x: 0,
+            offset_y: 0,
+            opacity: ev.opacity,
+            sweep: None,
+        }));
+    }
+
+    // 3. Character fill layers (0): defer clip and opacity to the GPU when active.
+    let reuse_fill_all =
+        fill_all_buf.is_some() && layout.fill_groups.len() == 1 && layout.sweep_groups.is_empty();
+    let emit_fill = |out: &mut Vec<GpuLayer>, buf: Vec<u8>, color: u32| {
+        if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 || !buf.iter().any(|&a| a > 0) {
+            return;
+        }
+        if needs_gpu_finalize {
+            out.push(GpuLayer::Effect(GpuEffectLayer {
+                x: x0,
+                y: y0,
+                w,
+                h,
+                stride: w as usize,
+                alpha: buf,
+                cutout: None,
+                clip: clip_buf.clone(),
+                color,
+                kind: ImageKind::Character,
+                blur_be: 0,
+                blur_sigma: 0.0,
+                offset_x: 0,
+                offset_y: 0,
+                opacity: ev.opacity,
+                sweep: None,
+            }));
+        } else {
             let mut images = Vec::new();
             finalize_and_emit(
                 &mut images,
@@ -208,34 +253,17 @@ fn rasterize_cached_glyph_event_gpu(
                 h,
                 buf,
                 color,
-                ImageKind::Outline,
+                ImageKind::Character,
                 ev,
                 cfg,
             );
             out.extend(images.into_iter().map(GpuLayer::Image));
         }
-    }
-
-    // 3. Character fill layers (0).
-    let reuse_fill_all =
-        fill_all_buf.is_some() && layout.fill_groups.len() == 1 && layout.sweep_groups.is_empty();
+    };
     if reuse_fill_all {
         let ((color, _, _), _idxs) = layout.fill_groups.iter().next().expect("one fill group");
         let buf = fill_all_buf.take().expect("fill_all mask");
-        let mut images = Vec::new();
-        finalize_and_emit(
-            &mut images,
-            x0,
-            y0,
-            w,
-            h,
-            buf,
-            *color,
-            ImageKind::Character,
-            ev,
-            cfg,
-        );
-        out.extend(images.into_iter().map(GpuLayer::Image));
+        emit_fill(out, buf, *color);
     } else {
         for ((color, _, _), idxs) in &layout.fill_groups {
             if (color & 0xFF) >= 0xFF {
@@ -244,20 +272,7 @@ fn rasterize_cached_glyph_event_gpu(
             let Some(buf) = layout.compose(idxs, false) else {
                 return;
             };
-            let mut images = Vec::new();
-            finalize_and_emit(
-                &mut images,
-                x0,
-                y0,
-                w,
-                h,
-                buf,
-                *color,
-                ImageKind::Character,
-                ev,
-                cfg,
-            );
-            out.extend(images.into_iter().map(GpuLayer::Image));
+            emit_fill(out, buf, *color);
         }
     }
 
@@ -611,7 +626,7 @@ pub fn rasterize_event_gpu(
         };
         let src_vec = src_buf.to_vec();
         let sigma = (blur_q as f64 / 64.0) as f32;
-        if be > 0 || sigma > 0.0 || sx != 0 || sy != 0 {
+        if be > 0 || sigma > 0.0 || sx != 0 || sy != 0 || ev.clip.is_some() || ev.opacity < 0.9999 {
             emit_effect(
                 out,
                 src_vec,
@@ -628,15 +643,16 @@ pub fn rasterize_event_gpu(
         }
     }
 
-    // 2. Outline layers (1): blur, then subtract raw fill coverage, clip and opacity.
-    for (okey, mut buf) in rendered_outlines {
+    // 2. Outline layers (1): blur, then subtract raw fill coverage, clip and opacity on GPU.
+    let needs_gpu_finalize = ev.clip.is_some() || ev.opacity < 0.9999;
+    for (okey, buf) in rendered_outlines {
         let color = okey.0;
         let (_, _, _, be, blur_q) = okey;
         if (color & 0xFF) >= 0xFF {
             continue;
         }
         let sigma = (blur_q as f64 / 64.0) as f32;
-        if be > 0 || sigma > 0.0 {
+        if be > 0 || sigma > 0.0 || fill_all_buf.is_some() || needs_gpu_finalize {
             emit_effect(
                 out,
                 buf,
@@ -648,15 +664,8 @@ pub fn rasterize_event_gpu(
                 0,
                 0,
             );
-        } else {
-            if let Some(fill_all_data) = fill_all_buf.as_deref() {
-                for (oa, &fa) in buf.iter_mut().zip(fill_all_data.iter()) {
-                    *oa = oa.saturating_sub(fa);
-                }
-            }
-            if buf.iter().any(|&a| a > 0) {
-                emit_cpu(out, buf, color, ImageKind::Outline);
-            }
+        } else if buf.iter().any(|&a| a > 0) {
+            emit_cpu(out, buf, color, ImageKind::Outline);
         }
     }
 
@@ -674,7 +683,7 @@ pub fn rasterize_event_gpu(
         m.fill_path(&path, FillRule::Winding, true, tx);
         let buf = m.take();
         let sigma = (blur_q as f64 / 64.0) as f32;
-        if be > 0 || sigma > 0.0 {
+        if be > 0 || sigma > 0.0 || needs_gpu_finalize {
             emit_effect(out, buf, None, color, ImageKind::Character, be, sigma, 0, 0);
         } else {
             emit_cpu(out, buf, color, ImageKind::Character);

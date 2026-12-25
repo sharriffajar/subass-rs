@@ -38,6 +38,14 @@ change set.
   ping-pong/final textures, growable uniform buffer, blur/finalize/composite
   bind groups, and upload scratch buffers), invalidating intermediate bind
   groups only when resources or operation counts change.
+- **GPU finalize deferral (`ass-gpu` milestone 4):** inside GPU-effect events,
+  unblurred outlines (with cutout subtraction, clip, or opacity `< 1.0`),
+  unblurred shadows with clip/opacity, and character fills with clip/opacity are
+  now emitted as `GpuLayer::Effect` layers instead of being finalized on CPU as
+  `GpuLayer::Image`. Only pure unblurred fills with no cutout/clip/opacity/sweep
+  remain as direct `R8Unorm` atlas images. `effect_bench` layer mixes moved from
+  `img/eff`: `shadow_1080p` `7/3 → 5/5`, `heavy_1080p` `3/6 → 2/7`,
+  `layered_1080p` `4/8 → 2/10`, `heavy_4k` `3/6 → 2/7` (all `max_delta <= 2`).
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
