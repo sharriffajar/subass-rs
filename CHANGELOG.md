@@ -46,6 +46,14 @@ change set.
   remain as direct `R8Unorm` atlas images. `effect_bench` layer mixes moved from
   `img/eff`: `shadow_1080p` `7/3 → 5/5`, `heavy_1080p` `3/6 → 2/7`,
   `layered_1080p` `4/8 → 2/10`, `heavy_4k` `3/6 → 2/7` (all `max_delta <= 2`).
+  Verified on real **Vulkan Tesla T4 (NVIDIA, driver `580.82.7.0`)** with
+  `ASS_GPU_REQUIRE_DEVICE=1`: `effect_bench` uncached end-to-end medians
+  (CPU → GPU) `9.32 → 5.43 ms` (`blur_1080p`), `14.50 → 9.13 ms`
+  (`shadow_1080p`), `16.47 → 5.38 ms` (`heavy_1080p`), `25.89 → 11.36 ms`
+  (`layered_1080p`), `56.81 → 10.02 ms` (`heavy_4k`); GPU composite-only
+  `0.898 / 0.697 / 1.057 / 1.803 / 3.000 ms` (about `0.4–1.1 ms` slower than
+  milestone 3 due to extra PCIe uploads for `cutout`/`clip` buffers and
+  `Rgba16Float` finalize passes on unblurred layers).
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
