@@ -54,6 +54,20 @@ change set.
   `0.898 / 0.697 / 1.057 / 1.803 / 3.000 ms` (about `0.4–1.1 ms` slower than
   milestone 3 due to extra PCIe uploads for `cutout`/`clip` buffers and
   `Rgba16Float` finalize passes on unblurred layers).
+- **GPU vector fill rasterizer wired into `EffectEngine` (`ass-gpu` milestone 5):**
+  `ass-core` adds `GpuVectorFill`, `flatten_bezpath_to_segments`,
+  `GpuEffectLayer::source_segments`, and `Renderer::render_gpu_frame_vector` to
+  emit flattened segments for uncached character fills and karaoke sweeps
+  instead of running `tiny-skia` fill rasterization on CPU. `ass-gpu` adds
+  `VectorFillRasterizer` (`vector.rs` + `vector_fill.wgsl`: 8-px row binning,
+  8×8 = 64-sample non-zero winding, `Rgba32Float` data textures with
+  `filterable: false`, per-slot uploads to avoid multi-fill command-encoder
+  overwrite hazards) and renders directly into `slot.source` (`R8Unorm`) inside
+  `EffectEngine`. Verified on real **Vulkan Tesla T4 (NVIDIA, driver
+  `580.82.7.0`)** with `ASS_GPU_REQUIRE_DEVICE=1`: 6/6 unit + 14/14
+  `gpu_composite` + 5/5 `gpu_vector_fill` + 1 doctest passed (end-to-end
+  `render_gpu_frame_vector` fixture `mean_abs` `0.0023–0.0184`, `max_delta <= 63`
+  vs `tiny-skia` 4-row AA).
 - **GPU M4 upload & `aux` deduplication optimization:** `GpuEffectLayer`
   now stores `alpha`, `cutout`, and `clip` in `Arc<Vec<u8>>` to eliminate
   per-layer CPU copies when shared across shadow/outline/sweep layers;

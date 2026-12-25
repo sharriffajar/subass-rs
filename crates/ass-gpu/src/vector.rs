@@ -18,13 +18,18 @@ struct VectorUniform {
     band_info: [u32; 4],
 }
 
+#[derive(Default)]
+struct VectorSlot {
+    seg_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    band_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+}
+
 /// Reusable GPU rasterizer that fills flattened closed paths into `R8Unorm` coverage masks.
 pub struct VectorFillRasterizer {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    seg_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
-    band_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    slots: Vec<VectorSlot>,
+    uniform_buffers: Vec<wgpu::Buffer>,
     scratch_segs: Vec<[f32; 4]>,
     scratch_bands: Vec<[f32; 4]>,
 }
@@ -109,19 +114,11 @@ impl VectorFillRasterizer {
             cache: None,
         });
 
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ass-gpu-vector-fill-uniform"),
-            size: std::mem::size_of::<VectorUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         Self {
             layout,
             pipeline,
-            uniform_buffer,
-            seg_tex: None,
-            band_tex: None,
+            slots: Vec::new(),
+            uniform_buffers: Vec::new(),
             scratch_segs: Vec::new(),
             scratch_bands: Vec::new(),
         }
@@ -178,13 +175,32 @@ impl VectorFillRasterizer {
         Ok(texture)
     }
 
-    /// Record a GPU non-zero winding fill pass into an existing `R8Unorm` render target view.
+    /// Record a GPU non-zero winding fill pass into an existing `R8Unorm` render target view
+    /// using slot `0` (convenience wrapper for single-fill frames).
     #[allow(clippy::too_many_arguments)]
     pub fn record_into_view(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        segments: &[[f32; 4]],
+    ) -> Result<(), GpuCompositeError> {
+        self.record_into_view_slot(device, queue, encoder, 0, target_view, width, height, segments)
+    }
+
+    /// Record a GPU non-zero winding fill pass using a dedicated per-`slot_index` resource set
+    /// so multiple vector fills inside a single submitted command encoder do not overwrite each
+    /// other's `queue.write_texture` / `queue.write_buffer` uploads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_into_view_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        slot_index: usize,
         target_view: &wgpu::TextureView,
         width: u32,
         height: u32,
@@ -265,19 +281,46 @@ impl VectorFillRasterizer {
             self.scratch_bands.resize(band_padded_len, [0.0; 4]);
         }
 
-        ensure_rgba32f_tex(device, &mut self.seg_tex, "ass-gpu-vector-segs", seg_tw, seg_rows);
-        ensure_rgba32f_tex(device, &mut self.band_tex, "ass-gpu-vector-bands", band_tw, band_rows);
+        while self.slots.len() <= slot_index {
+            self.slots.push(VectorSlot::default());
+        }
+        while self.uniform_buffers.len() <= slot_index {
+            self.uniform_buffers
+                .push(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ass-gpu-vector-fill-uniform"),
+                    size: std::mem::size_of::<VectorUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+        let slot = &mut self.slots[slot_index];
+        let uniform_buffer = &self.uniform_buffers[slot_index];
+
+        ensure_rgba32f_tex(
+            device,
+            &mut slot.seg_tex,
+            "ass-gpu-vector-segs",
+            seg_tw,
+            seg_rows,
+        );
+        ensure_rgba32f_tex(
+            device,
+            &mut slot.band_tex,
+            "ass-gpu-vector-bands",
+            band_tw,
+            band_rows,
+        );
 
         write_rgba32f_tex(
             queue,
-            &self.seg_tex.as_ref().expect("seg tex").2,
+            &slot.seg_tex.as_ref().expect("seg tex").2,
             seg_tw,
             seg_rows,
             &self.scratch_segs,
         );
         write_rgba32f_tex(
             queue,
-            &self.band_tex.as_ref().expect("band tex").2,
+            &slot.band_tex.as_ref().expect("band tex").2,
             band_tw,
             band_rows,
             &self.scratch_bands,
@@ -287,7 +330,7 @@ impl VectorFillRasterizer {
             dims: [width, height, seg_tw, band_tw],
             band_info: [BAND_HEIGHT, num_bands, 0, 0],
         };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ass-gpu-vector-fill-bind-group"),
@@ -296,18 +339,18 @@ impl VectorFillRasterizer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(
-                        &self.seg_tex.as_ref().expect("seg tex").3,
+                        &slot.seg_tex.as_ref().expect("seg tex").3,
                     ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(
-                        &self.band_tex.as_ref().expect("band tex").3,
+                        &slot.band_tex.as_ref().expect("band tex").3,
                     ),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.uniform_buffer.as_entire_binding(),
+                    resource: uniform_buffer.as_entire_binding(),
                 },
             ],
         });

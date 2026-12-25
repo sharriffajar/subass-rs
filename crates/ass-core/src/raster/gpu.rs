@@ -54,6 +54,11 @@ pub struct GpuEffectLayer {
     pub cutout: Option<Arc<Vec<u8>>>,
     /// Shared optional event `\clip`/`\iclip` mask.
     pub clip: Option<Arc<Vec<u8>>>,
+    /// Optional flattened closed path segments `[x0, y0, x1, y1]` in layer-local coordinates.
+    ///
+    /// When `Some`, `ass-gpu` rasterizes `slot.source` directly on the GPU via
+    /// `VectorFillRasterizer` instead of uploading `alpha` from CPU.
+    pub source_segments: Option<Arc<Vec<[f32; 4]>>>,
     pub color: u32,
     pub kind: ImageKind,
     /// `\be` binomial passes (`0..=16`).
@@ -233,6 +238,7 @@ fn rasterize_cached_glyph_event_gpu(
             alpha: src_buf,
             cutout: None,
             clip: clip_buf.clone(),
+            source_segments: None,
             color: *color,
             kind: ImageKind::Shadow,
             blur_be: 0,
@@ -271,6 +277,7 @@ fn rasterize_cached_glyph_event_gpu(
             alpha: buf,
             cutout: fill_all_buf.clone(),
             clip: clip_buf.clone(),
+            source_segments: None,
             color,
             kind: ImageKind::Outline,
             blur_be: 0,
@@ -299,6 +306,7 @@ fn rasterize_cached_glyph_event_gpu(
                 alpha: buf,
                 cutout: None,
                 clip: clip_buf.clone(),
+                source_segments: None,
                 color,
                 kind: ImageKind::Character,
                 blur_be: 0,
@@ -401,6 +409,7 @@ fn emit_sweep_pair_gpu(
             alpha: Arc::clone(&base_alpha),
             cutout: None,
             clip: clip_buf.clone(),
+            source_segments: None,
             color,
             kind: ImageKind::Character,
             blur_be: be,
@@ -490,6 +499,7 @@ fn rasterize_line_boxes_gpu(
                     alpha: Arc::new(alpha),
                     cutout: None,
                     clip: clip_buf,
+                    source_segments: None,
                     color,
                     kind,
                     blur_be: be,
@@ -516,8 +526,36 @@ pub fn rasterize_event_gpu(
     ev: &PositionedEvent,
     embedded: &[EmbeddedFont],
     cfg: &RenderConfig,
+    outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: Option<&mut GlyphBitmapCache>,
+    out: &mut Vec<GpuLayer>,
+) {
+    rasterize_event_gpu_inner(lib, ev, embedded, cfg, outline_cache, glyph_cache, false, out);
+}
+
+/// Rasterize one event into GPU-ready layers, emitting flattened `source_segments` for
+/// uncached character fills and karaoke sweeps so `ass-gpu` rasterizes them directly on GPU.
+pub fn rasterize_event_gpu_vector(
+    lib: &Library,
+    ev: &PositionedEvent,
+    embedded: &[EmbeddedFont],
+    cfg: &RenderConfig,
+    outline_cache: Option<&mut OutlineCache>,
+    glyph_cache: Option<&mut GlyphBitmapCache>,
+    out: &mut Vec<GpuLayer>,
+) {
+    rasterize_event_gpu_inner(lib, ev, embedded, cfg, outline_cache, glyph_cache, true, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_event_gpu_inner(
+    lib: &Library,
+    ev: &PositionedEvent,
+    embedded: &[EmbeddedFont],
+    cfg: &RenderConfig,
     mut outline_cache: Option<&mut OutlineCache>,
     glyph_cache: Option<&mut GlyphBitmapCache>,
+    use_vector_fills: bool,
     out: &mut Vec<GpuLayer>,
 ) {
     if !ev.line_boxes.is_empty() {
@@ -618,6 +656,7 @@ pub fn rasterize_event_gpu(
             alpha,
             cutout,
             clip: clip_buf.clone(),
+            source_segments: None,
             color,
             kind,
             blur_be,
@@ -736,7 +775,34 @@ pub fn rasterize_event_gpu(
 
     // 3. Character fill layers (0). With a border, fill is unblurred even when the border blurs.
     for ((color, be, blur_q), bez) in fill_groups {
-        if (color & 0xFF) >= 0xFF {
+        if (color & 0xFF) >= 0xFF || ev.opacity <= 0.0 {
+            continue;
+        }
+        let sigma = (blur_q as f64 / 64.0) as f32;
+        if use_vector_fills && (be > 0 || sigma > 0.0 || needs_gpu_finalize) {
+            let segs = flatten_bezpath_to_segments(&bez, -(x0 as f32), -(y0 as f32), 0.15);
+            if segs.is_empty() {
+                continue;
+            }
+            out.push(GpuLayer::Effect(GpuEffectLayer {
+                x: x0,
+                y: y0,
+                w,
+                h,
+                stride: w as usize,
+                alpha: Arc::new(Vec::new()),
+                cutout: None,
+                clip: clip_buf.clone(),
+                source_segments: Some(Arc::new(segs)),
+                color,
+                kind: ImageKind::Character,
+                blur_be: be,
+                blur_sigma: sigma,
+                offset_x: 0,
+                offset_y: 0,
+                opacity: ev.opacity,
+                sweep: None,
+            }));
             continue;
         }
         let Some(path) = kurbo_to_tiny_skia(&bez) else {
@@ -747,7 +813,6 @@ pub fn rasterize_event_gpu(
         };
         m.fill_path(&path, FillRule::Winding, true, tx);
         let buf = m.take();
-        let sigma = (blur_q as f64 / 64.0) as f32;
         if be > 0 || sigma > 0.0 || needs_gpu_finalize {
             emit_effect(
                 out,
@@ -768,6 +833,44 @@ pub fn rasterize_event_gpu(
     // 4. Partially swept karaoke (\kf/\K): blur and split on the GPU in CPU order
     // (unlit secondary first, then lit primary).
     for item in sweep_items {
+        if use_vector_fills {
+            let segs = flatten_bezpath_to_segments(&item.path, -(x0 as f32), -(y0 as f32), 0.15);
+            if segs.is_empty() || w == 0 || h == 0 || ev.opacity <= 0.0 {
+                continue;
+            }
+            let segs_arc = Arc::new(segs);
+            let be = item.be.clamp(0, 16);
+            let sigma = (item.blur_q as f64 / 64.0) as f32;
+            for (color, primary_side) in [(item.secondary, false), (item.primary, true)] {
+                if (color & 0xFF) >= 0xFF {
+                    continue;
+                }
+                out.push(GpuLayer::Effect(GpuEffectLayer {
+                    x: x0,
+                    y: y0,
+                    w,
+                    h,
+                    stride: w as usize,
+                    alpha: Arc::new(Vec::new()),
+                    cutout: None,
+                    clip: clip_buf.clone(),
+                    source_segments: Some(Arc::clone(&segs_arc)),
+                    color,
+                    kind: ImageKind::Character,
+                    blur_be: be,
+                    blur_sigma: sigma,
+                    offset_x: 0,
+                    offset_y: 0,
+                    opacity: ev.opacity,
+                    sweep: Some(GpuSweep {
+                        split_x: item.split_x,
+                        rtl: item.rtl,
+                        primary: primary_side,
+                    }),
+                }));
+            }
+            continue;
+        }
         let Some(path) = kurbo_to_tiny_skia(&item.path) else {
             continue;
         };

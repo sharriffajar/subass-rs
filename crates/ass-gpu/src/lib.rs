@@ -433,7 +433,7 @@ impl GpuCompositor {
                             reason: "alpha buffer size overflows",
                         },
                     )?;
-                    if effect.alpha.len() < needed {
+                    if effect.source_segments.is_none() && effect.alpha.len() < needed {
                         return Err(GpuCompositeError::InvalidLayer {
                             index,
                             reason: "alpha buffer is shorter than stride * height",

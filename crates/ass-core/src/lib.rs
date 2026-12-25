@@ -276,6 +276,28 @@ impl Renderer {
         track: &ParsedTrack,
         now_ms: i64,
     ) -> Vec<GpuLayer> {
+        self.render_gpu_frame_inner(lib, track, now_ms, false)
+    }
+
+    /// Lay out and rasterize the current frame into GPU-ready layers, emitting flattened
+    /// `source_segments` for uncached character fills and karaoke sweeps so `ass-gpu`
+    /// rasterizes them directly on the GPU via `VectorFillRasterizer`.
+    pub fn render_gpu_frame_vector(
+        &mut self,
+        lib: &Library,
+        track: &ParsedTrack,
+        now_ms: i64,
+    ) -> Vec<GpuLayer> {
+        self.render_gpu_frame_inner(lib, track, now_ms, true)
+    }
+
+    fn render_gpu_frame_inner(
+        &mut self,
+        lib: &Library,
+        track: &ParsedTrack,
+        now_ms: i64,
+        use_vector_fills: bool,
+    ) -> Vec<GpuLayer> {
         self.caches.sync_generation(lib.font_generation);
         let layout_frame = if self.cfg.cache_enabled {
             layout::layout_frame_cached(lib, track, &self.cfg, now_ms, &mut self.caches.layouts)
@@ -289,7 +311,12 @@ impl Renderer {
             }
             if raster::gpu::event_has_gpu_effects(ev) {
                 let cache_enabled = self.cfg.cache_enabled;
-                raster::gpu::rasterize_event_gpu(
+                let raster_fn = if use_vector_fills {
+                    raster::gpu::rasterize_event_gpu_vector
+                } else {
+                    raster::gpu::rasterize_event_gpu
+                };
+                raster_fn(
                     lib,
                     ev,
                     &track.fonts,

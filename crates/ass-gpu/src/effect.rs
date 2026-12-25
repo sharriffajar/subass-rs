@@ -5,6 +5,8 @@ use std::num::NonZeroU64;
 use ass_core::GpuEffectLayer;
 use bytemuck::{Pod, Zeroable};
 
+use crate::vector::VectorFillRasterizer;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct BlurUniform {
@@ -204,6 +206,7 @@ pub(crate) struct EffectEngine {
     scratch_uniform: Vec<u8>,
     /// Per-frame `(w, h, cutout_ptr, clip_ptr, owner_slot)` for deduplicating shared `aux` uploads.
     frame_aux_owners: Vec<(u32, u32, usize, usize, usize)>,
+    vector: VectorFillRasterizer,
 }
 
 impl EffectEngine {
@@ -393,6 +396,7 @@ impl EffectEngine {
             scratch_aux: Vec::new(),
             scratch_uniform: Vec::new(),
             frame_aux_owners: Vec::new(),
+            vector: VectorFillRasterizer::new(device),
         }
     }
 
@@ -432,6 +436,7 @@ impl EffectEngine {
             scratch_aux,
             scratch_uniform,
             frame_aux_owners,
+            vector,
         } = self;
         let w = layer.w;
         let h = layer.h;
@@ -471,14 +476,30 @@ impl EffectEngine {
             w,
             h,
             wgpu::TextureFormat::R8Unorm,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
-        write_r8_into(
-            queue,
-            scratch_r8,
-            &slot.source.as_ref().expect("source texture").texture,
-            layer,
-        );
+        if let Some(segs) = layer.source_segments.as_deref() {
+            let source_view = &slot.source.as_ref().expect("source texture").view;
+            let _ = vector.record_into_view_slot(
+                device,
+                queue,
+                encoder,
+                slot_index,
+                source_view,
+                w,
+                h,
+                segs,
+            );
+        } else {
+            write_r8_into(
+                queue,
+                scratch_r8,
+                &slot.source.as_ref().expect("source texture").texture,
+                layer,
+            );
+        }
 
         let aux_owner_slot = if let Some(owner) = shared_aux_owner {
             owner

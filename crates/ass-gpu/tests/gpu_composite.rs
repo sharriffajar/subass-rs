@@ -519,6 +519,7 @@ fn effect_layer(x: i32, y: i32, w: u32, h: u32, alpha: Vec<u8>, color: u32) -> G
         alpha: std::sync::Arc::new(alpha),
         cutout: None,
         clip: None,
+        source_segments: None,
         color,
         kind: ImageKind::Shadow,
         blur_be: 0,
