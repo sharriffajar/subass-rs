@@ -4,11 +4,20 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
-Post-`0.1.0` roadmap items #4–#9. The workspace version remains `0.1.0`; no
-version bump, tag, or release is included in this change set.
+Post-`0.1.0` roadmap items #4–#9 plus the optional GPU compositing/texture
+export milestone. The workspace version remains `0.1.0`; no version bump, tag,
+or release is included in this change set.
 
 ### Added
 
+- **GPU compositing and texture export (`ass-gpu`):** optional workspace crate
+  built on `wgpu` 31 (kept out of the `ass-capi`/`libass.so.9` dependency graph).
+  It composites `ass-core::RenderedImage` layers in order into a
+  `wgpu::TextureView` or a newly allocated `wgpu::Texture` (`Rgba8Unorm` /
+  `Bgra8Unorm`, premultiplied alpha) using an `R8Unorm` alpha atlas with shelf
+  packing, multi-page batches, reusable page textures, and a reusable instance
+  buffer. Includes parity tests against a CPU premultiplied reference and the
+  `composite_bench` example.
 - **#5 C ABI behavior completion:** `ass_set_style_overrides` and
   `ass_process_force_style`; selective style overrides via
   `ass_set_selective_style_override[_enabled]` (default renderer override bits
@@ -68,9 +77,17 @@ version bump, tag, or release is included in this change set.
 - **Parity:** 139/139 rows pass across 100 fixtures. Dialogue: minimum
   `SSIM_RGB 0.9738`, maximum `bbox_delta_px 1`. Typesetting: minimum
   `SSIM_RGB 0.9573`, maximum `bbox_delta_px 2`.
-- **Tests:** `ass-core` 40 tests, `ass-capi` 6 tests, `abi_layout` 1 test; all
-  pass. Clippy `-D warnings` is clean for the workspace excluding
-  `ass-diff-test` and for `ass-diff-test --all-targets`.
+- **Tests:** `ass-core` 40 tests, `ass-capi` 6 tests, `ass-gpu` 5 unit tests +
+  5 GPU integration tests + 1 doctest, and `abi_layout` 1 test; all pass. Clippy
+  `-D warnings` is clean for the workspace excluding `ass-diff-test` and for
+  `ass-diff-test --all-targets`.
+- **GPU compositing (Vulkan Tesla T4 via Colab, release, composite + wait):**
+  GPU integration tests pass with max delta ≤ 2 bytes against the CPU
+  premultiplied reference (01_dialogue_latin fixture max delta 1). Median
+  composite timings: dialogue 1080p `0.157 ms` (naive CPU reference `3.008 ms`),
+  heavy typesetting 1080p `0.320 ms` (`10.182 ms`), dialogue 4K `0.354 ms`
+  (`13.002 ms`), heavy typesetting 4K `0.860 ms` (`41.542 ms`). Tests also pass
+  on local GL llvmpipe.
 - **Fuzzing:** bounded ASan campaigns with `-rss_limit_mb=512 -timeout=10`:
   `fuzz_render` 5,095 executions in 181 s (peak RSS 467 MiB), `fuzz_capi` 3,761
   executions in 181 s (peak RSS 456 MiB), and `fuzz_parse` 22,911 executions in

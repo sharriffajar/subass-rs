@@ -26,10 +26,16 @@ Legenda:
 - [x] **#8 Fuzzing** — target `fuzz_render` dan `fuzz_capi` di samping `fuzz_parse`; kampanye berbatas 180 s / 180 s / 60 s tanpa crash/OOM.
 - [x] **#9 Profiling & optimasi** — profiling jalur cached, fusi konversi u8→f32 pada pass horizontal pertama box blur (bit-identical), benchmark cached + `--no-cache` BASE tercatat.
 
+### GPU compositing & ekspor tekstur (lanjutan pasca-`v0.1.0`)
+
+- [x] **Crate opsional `ass-gpu`** — komposisi layer `RenderedImage` dengan `wgpu` 31 ke `wgpu::TextureView`/`wgpu::Texture` (`Rgba8Unorm`/`Bgra8Unorm`), premultiplied alpha, atlas `R8Unorm` multi-page, cache halaman + instance buffer, validasi input. Tidak masuk dependency graph `ass-capi`/`libass.so.9`.
+- [x] **Verifikasi GPU** — 5 unit test atlas + 5 integration test GPU (parity vs referensi CPU; max delta ≤ 2 byte, fixture `01_dialogue_latin.ass` max delta 1) + 1 doctest; lulus di Vulkan Tesla T4 (Colab) dan GL llvmpipe lokal.
+- [x] **Baseline benchmark T4 release** — composite + wait (median): dialogue 1080p `0.157 ms` (referensi CPU `3.008 ms`), heavy 1080p `0.320 ms` (`10.182 ms`), dialogue 4K `0.354 ms` (`13.002 ms`), heavy 4K `0.860 ms` (`41.542 ms`). Referensi CPU adalah kompositor premultiplied naif, bukan total waktu render.
+
 ### Verifikasi yang sudah lulus
 
 - [x] **Parity** — 139/139 baris lulus: dialogue min `SSIM_RGB 0.9738`, `bbox_delta_px <= 1`; typesetting min `SSIM_RGB 0.9573`, `bbox_delta_px <= 2`.
-- [x] **Tests** — `ass-core` 40, `ass-capi` 6, `abi_layout` 1; clippy `-D warnings` bersih.
+- [x] **Tests** — `ass-core` 40, `ass-capi` 6, `ass-gpu` 5 unit + 5 integration + 1 doctest, `abi_layout` 1; clippy `-D warnings` bersih.
 - [x] **Benchmark cached** — target median + p95 lulus (1080p dialogue dynamic `0.560 ms`, heavy typesetting `3.181 ms`, static `0.001 ms`; 4K `1.705 ms`, `7.512 ms`).
 - [x] **Pure Rust & supply chain** — tanpa `DT_NEEDED`/simbol FreeType, HarfBuzz, FriBidi, Fontconfig; `SONAME libass.so.9`; `dlopen_probe`, smoke test `mpv`/`ffmpeg`, `cargo audit`, dan `cargo deny check` lulus.
 - [x] **Fuzz berbatas** — `fuzz_render` 5.095 eksekusi / 181 s, `fuzz_capi` 3.761 / 181 s, `fuzz_parse` 22.911 / 61 s; nol crash/OOM.
@@ -38,7 +44,7 @@ Legenda:
 
 ### Performa & arsitektur render
 
-- [ ] Backend GPU (`wgpu`/`vello`) dan ekspor `wgpu::Texture`.
+- [ ] GPU vector rasterizer dan efek berat di GPU (`vello` atau compute shader): fill/stroke/blur/shadow/clip/transform masih di CPU; `ass-gpu` saat ini hanya komposisi layer + ekspor tekstur.
 - [ ] Custom CPU scanline rasterizer.
 - [ ] Intrinsik SIMD manual (AVX2/NEON) dan/atau paralelisasi `rayon`.
 - [ ] Desain 4-tier LRU dan composite-frame cache multi-frame (saat ini cache LRU berbatas per komponen + cache 1 frame untuk `detect_change == 0`).
