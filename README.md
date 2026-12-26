@@ -2,7 +2,7 @@
 
 Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in `libass.so.9` ABI compatibility for `mpv` and FFmpeg — with zero C font/shaping dependencies (`FreeType`, `HarfBuzz`, `FriBidi`, `Fontconfig`) and an optional `wgpu` GPU backend (`subrs-gpu`).
 
-*   **Live Demo (WASM + WebGPU):** [sharriffajar.github.io/subrs](https://sharriffajar.github.io/subrs/) (runs 100% client-side in your browser — live presets, telemetry, WebGPU/CPU toggle, and local video overlay)
+*   **Website & Live Studio (WASM + WebGPU):** [nvm.web.id/subrs](https://nvm.web.id/subrs/) · [Live Web Studio](https://nvm.web.id/subrs/studio/) (runs 100% client-side in your browser — live presets, telemetry, WebGPU/CPU toggle, and local video overlay)
 *   **Release:** [`v0.2.0`](https://github.com/sharriffajar/subrs/releases/tag/v0.2.0) (prebuilt Linux `x86_64` `libass.so.9` + `SHA256SUMS.txt` attached; future `v*` tags auto-build Linux/macOS/Windows via [release.yml](.github/workflows/release.yml)).
 *   **Design Doc:** [docs/designs/ass_pure_rust_renderer.md](docs/designs/ass_pure_rust_renderer.md)
 *   **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md)
