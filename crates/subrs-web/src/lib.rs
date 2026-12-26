@@ -63,8 +63,10 @@ impl SubrsPlayer {
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width.max(1);
         self.height = height.max(1);
-        self.renderer.cfg.frame_w = self.width;
-        self.renderer.cfg.frame_h = self.height;
+        let mut cfg = self.renderer.config().clone();
+        cfg.frame_w = self.width;
+        cfg.frame_h = self.height;
+        self.renderer.set_config(cfg);
         self.rgba.resize(self.width as usize * self.height as usize * 4, 0);
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.config.width = self.width;
@@ -97,6 +99,7 @@ impl SubrsPlayer {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|e| JsValue::from_str(&format!("request_adapter failed: {e}")))?;
@@ -116,6 +119,7 @@ impl SubrsPlayer {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: self.width.max(1),
             height: self.height.max(1),
             present_mode: caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo),
@@ -155,10 +159,17 @@ impl SubrsPlayer {
         let layers = self
             .renderer
             .render_gpu_frame_vector(&self.lib, &self.track, now_ms as i64);
-        let frame = gpu
-            .surface
-            .get_current_texture()
-            .map_err(|e| JsValue::from_str(&format!("get_current_texture failed: {e}")))?;
+        let frame = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            other => {
+                return Err(JsValue::from_str(&format!(
+                    "get_current_texture failed: {other:?}"
+                )));
+            }
+        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
