@@ -108,6 +108,18 @@ fn main() -> ExitCode {
         eprintln!("failed to create {}: {e}", out_dir.display());
         return ExitCode::FAILURE;
     }
+    if let Ok(entries) = fs::read_dir(&out_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_diff.png"))
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 
     let manifest_path = fixtures_dir.join("manifest.toml");
     let manifest_str = match fs::read_to_string(&manifest_path) {
