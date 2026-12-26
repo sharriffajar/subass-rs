@@ -842,7 +842,7 @@ Dialogue: 3,0:00:00.00,0:00:06.00,Sub,,0,0,0,,{\\fad(300,300)\\kf70}Pure {\\kf70
       {
         id: "heavy_layered",
         name: "Heavy Layered",
-        desc: "Fixture #100: clip, shear, blur, \\kf",
+        desc: "Clip, shear, blur & karaoke \\kf",
         script: `[Script Info]
 Title: Heavy layered composition
 ScriptType: v4.00+
@@ -857,15 +857,15 @@ Style: Alt,DejaVu Sans,32,&H00FFE0A0,&H000000FF,&H00000000,&H80000000,0,0,0,0,10
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,360)\\c&H402020&\\bord0\\shad0\\blur3\\p1}m -300 -90 l 300 -90 300 90 -300 90 c{\\p0}
-Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,300)\\org(640,300)\\frz-5\\blur1.2\\fad(400,400)\\t(0,3000,\\c&H00FFE0&)}{\\kf150}LAYERED {\\kf150}HEAVY
-Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,390)\\fs28\\bord2\\shad1\\c&H00D0FF&\\clip(240,320,1040,460)}Clipped subtitle engine combo
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,350)\\c&H402020&\\bord0\\shad0\\blur3\\p1}m 0 0 l 640 0 640 190 0 190 c{\\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,305)\\org(640,305)\\frz-5\\blur1.2\\fad(400,400)\\t(0,3000,\\c&H00FFE0&)}{\\kf150}LAYERED {\\kf150}HEAVY
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,395)\\fs28\\bord2\\shad1\\c&H00D0FF&\\clip(240,320,1040,460)}Clipped subtitle engine combo
 Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,540)\\fnDejaVu Sans\\fs30\\fsp2\\fax0.1\\blur0.5}Sheared blurred tail`
       },
       {
         id: "typeset",
         name: "Anime Typeset",
-        desc: "Fixture #16: vector box & color tween",
+        desc: "Vector box, tilt & color tween",
         script: `[Script Info]
 Title: Heavy Typesetting Combo
 ScriptType: v4.00+
@@ -879,7 +879,7 @@ Style: Sign,Liberation Sans,52,&H00F0F8FF,&H0000FFFF,&H00301060,&H80000000,1,0,0
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,360)\\c&H402020&\\bord0\\shad0\\blur3\\p1}m -260 -70 l 260 -70 260 70 -260 70 c{\\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,366)\\c&H402020&\\bord0\\shad0\\blur3\\p1}m 0 0 l 580 0 580 160 0 160 c{\\p0}
 Dialogue: 1,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,340)\\org(640,340)\\frz-4\\blur1.2\\fad(400,400)}{\\kf150}TYPESET {\\kf150}COMBO
 Dialogue: 2,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,400)\\fs30\\bord2\\shad1\\c&H00D0FF&\\t(0,3000,\\c&H80FF80&)}Subtitle Engine Benchmark`
       },
