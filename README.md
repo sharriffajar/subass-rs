@@ -3,13 +3,13 @@
 Pure-Rust ASS (*Advanced SubStation Alpha*) subtitle renderer targeting drop-in `libass.so.9` ABI compatibility for `mpv` and FFmpeg — with zero C font/shaping dependencies (`FreeType`, `HarfBuzz`, `FriBidi`, `Fontconfig`) and an optional `wgpu` GPU backend (`subrs-gpu`).
 
 *   **Website & Live Studio (WASM + WebGPU):** [nvm.web.id/subrs](https://nvm.web.id/subrs/) · [Live Web Studio](https://nvm.web.id/subrs/studio/) (runs 100% client-side in your browser — live presets, telemetry, WebGPU/CPU toggle, and local video overlay)
-*   **Release:** [`v0.2.0`](https://github.com/sharriffajar/subrs/releases/tag/v0.2.0) (prebuilt Linux `x86_64` `libass.so.9` + `SHA256SUMS.txt` attached; future `v*` tags auto-build Linux/macOS/Windows via [release.yml](.github/workflows/release.yml)).
+*   **Release:** [`v0.2.1`](https://github.com/sharriffajar/subrs/releases/tag/v0.2.1) (prebuilt Linux `x86_64`, macOS `aarch64`, and Windows `x86_64` binaries + `SHA256SUMS.txt` auto-built via [release.yml](.github/workflows/release.yml)).
 *   **Design Doc:** [docs/designs/ass_pure_rust_renderer.md](docs/designs/ass_pure_rust_renderer.md)
 *   **Roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md)
 *   **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 *   **License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.2.1`)
 
 *   **Parity vs system `libass.so.9`:** **139/139** across 100 fixtures (`dialogue` 44/44 min `SSIM_RGB 0.9746`, `bbox_delta <= 1`; `typesetting` 95/95 min `SSIM_RGB 0.9574`, `bbox_delta <= 2`).
 *   **Drop-in `libass.so.9`:** verified in `mpv` and `ffmpeg` via `LD_PRELOAD` (47 exported `ass_*` symbols, `SONAME libass.so.9`, clean `DT_NEEDED`, no `wgpu` in `subrs-capi`).

@@ -2,6 +2,56 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.1] - 2026-12-26
+
+Project & crate namespace rename to **`subrs`**, complete `tiny-skia` removal,
+WGSL vector shader optimizations (4K cached **3.41 ms / 12.0× vs CPU** on real
+Vulkan Tesla T4), interactive WASM + WebGPU Web Studio, and automated
+cross-platform release packaging.
+
+### Added
+
+- **WASM + WebGPU Web Studio (`crates/subrs-web`, `web/`):** `#![forbid(unsafe_code)]`
+  `wasm-bindgen` bindings (`SubrsPlayer`) and live browser studio at
+  `https://nvm.web.id/subrs/studio/` and `https://sharriffajar.github.io/subrs/`
+  with bundled open-source fonts, 6 interactive ASS presets, live `WebGPU` ↔
+  `CPU WASM` switching, 4-tier cache toggle, local video/font/script drag-and-drop,
+  and real-time frame telemetry sparkline.
+- **GitHub Actions automation:** `.github/workflows/release.yml` builds and attaches
+  `subrs-v*` prebuilt archives for Linux (`x86_64`), macOS (`aarch64`), and Windows
+  (`x86_64`) plus `SHA256SUMS.txt` on `v*` tags; `.github/workflows/pages.yml` builds
+  and deploys the WASM + WebGPU studio.
+- **Colab T4 verification script:** `scripts/colab_t4_verify.sh` automates
+  headless NVIDIA Vulkan ICD setup (`libEGL_nvidia.so.0`) and `subrs-gpu`
+  test/benchmark execution on Colab T4 runtimes.
+
+### Changed
+
+- **Renamed project and crate namespace to `subrs`:** repository moved from
+  `subass-rs` to `subrs`; workspace crates renamed `ass-core` → `subrs-core`,
+  `ass-capi` → `subrs-capi`, `ass-gpu` → `subrs-gpu`, and `ass-diff-test` →
+  `subrs-diff-test` while preserving drop-in `SONAME libass.so.9` compatibility.
+- **Removed `tiny-skia` from `subrs-core` / `subrs-capi`:** replaced all remaining
+  path/stroke usage with pure `kurbo` + `scanline.rs`, removing `tiny-skia` and
+  `arrayref` from the dependency tree (`191` workspace deps, `0` advisories).
+- **WGSL shader optimizations (`subrs-gpu`):** precomputed `inv_dy` on CPU for
+  `vector_fill.wgsl`, pre-scaled stroke segments into `(1/rx, 1/ry)` space on CPU
+  for `vector_stroke.wgsl`, and cleaned up `blur.wgsl` step direction. On real
+  Vulkan Tesla T4 (driver `580.82.07`), cached `heavy_4k` dropped from `5.84 ms`
+  to **`3.41 ms`** (**12.0× vs CPU**, **-46% vs M4**).
+
+### Fixed
+
+- **`subrs-web` WebGPU transparency & startup:** prefer `CompositeAlphaMode::PreMultiplied`
+  for transparent compositing over video/backdrops, render immediately on CPU WASM,
+  probe WebGPU asynchronously with a 5 s timeout, and disable outdated `wasm-opt`
+  in `wasm-pack` release metadata for `rustc` reference-types compatibility.
+- **`subrs-diff-test` stale PNG cleanup:** delete stale `*_diff.png` files in
+  `--out` before each run so previously failed images cannot linger after fixes.
+- **`gpu_vector_fill` cross-driver threshold:** relaxed `mean_abs` parity check
+  from `0.05` to `0.08` to accommodate 1-ULP driver rounding differences between
+  `Gl llvmpipe` (`0.0494`) and NVIDIA Vulkan T4 (`0.0501`).
+
 ## [0.2.0] - 2026-12-25
 
 Major release covering post-`0.1.0` roadmap items #4–#9, the optional `ass-gpu`

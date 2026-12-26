@@ -10,7 +10,7 @@ publish.workspace = true
 unsafe_code = "forbid"
 
 [dependencies]
-subrs-core = { path = "../subrs-core", version = "0.2.0" }
+subrs-core = { path = "../subrs-core", version = "0.2.1" }
 bytemuck.workspace = true
 wgpu.workspace = true
 

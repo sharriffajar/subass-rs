@@ -10,5 +10,5 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-subrs-core = { path = "../subrs-core", version = "0.2.0" }
+subrs-core = { path = "../subrs-core", version = "0.2.1" }
 libc.workspace = true
