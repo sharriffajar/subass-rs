@@ -926,7 +926,7 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Arabic,,0,0,0,,{\\pos(640,460)}{\\kf350}مرح
       {
         id: "clip_blur",
         name: "Vector Clip & Blur",
-        desc: "Vector \\clip, \\iclip & large \\blur",
+        desc: "Animated \\clip, \\iclip & \\blur",
         script: `[Script Info]
 Title: Vector Clip and Gaussian Blur
 ScriptType: v4.00+
@@ -940,8 +940,8 @@ Style: Default,Liberation Sans,56,&H00FFFFFF,&H000000FF,&H00FF6030,&H80000000,1,
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,175)\\clip(m 420 135 l 860 155 820 220 400 198 c)}Vector shape \\clip
-Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,360)\\iclip(500,305,780,415)\\c&H80E5FF&}Inverse rect \\iclip
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\move(500,175,780,175,0,5000)\\clip(m 470 132 l 830 152 795 220 445 198 c)}Vector shape \\clip
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,360)\\iclip(340,305,560,415)\\t(0,2500,\\iclip(720,305,940,415))\\t(2500,5000,\\iclip(340,305,560,415))\\c&H80E5FF&}Inverse rect \\iclip
 Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,545)\\blur6\\t(0,2500,\\blur1)\\t(2500,5000,\\blur8)}Dynamic Gaussian \\blur`
       }
     ];
