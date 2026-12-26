@@ -184,7 +184,7 @@ impl SubrsPlayer {
                 wgpu::Color::TRANSPARENT,
             )
             .map_err(|e| JsValue::from_str(&format!("composite_frame_to_view failed: {e}")))?;
-        frame.present();
+        gpu.queue.present(frame);
         Ok(())
     }
 
