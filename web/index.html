@@ -1212,23 +1212,40 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,545)\\blur6\\t(0,25
       );
       updateFontBadge();
 
-      // Try WebGPU initialization on dedicated GPU canvas
-      if (navigator.gpu) {
-        try {
-          overlayText.textContent = "Initializing WebGPU pipeline…";
-          await player.init_webgpu(canvasGpu);
-          webGpuReady = player.has_webgpu();
-          useWebGpu = webGpuReady;
-        } catch (err) {
-          console.warn("WebGPU init fell back to CPU WASM:", err);
-          webGpuReady = false;
-          useWebGpu = false;
-        }
-      }
-
+      // Render immediately on CPU WASM so the stage never blocks on slow/broken WebGPU drivers
+      useWebGpu = false;
+      webGpuReady = false;
       updateBackendUI();
       selectPreset(PRESETS[0].id);
       stageOverlay.classList.add("hidden");
+
+      // Probe WebGPU asynchronously in the background with a strict timeout
+      if (navigator.gpu) {
+        backendPill.innerHTML = `<span class="dot"></span>CPU WASM (Probing WebGPU…)`;
+        canvasGpu.style.visibility = "hidden";
+        canvasGpu.classList.remove("hidden");
+        const timeout = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("WebGPU init timed out (5s)")), 5000)
+        );
+        Promise.race([player.init_webgpu(canvasGpu), timeout])
+          .then(() => {
+            canvasGpu.style.visibility = "";
+            if (player.has_webgpu()) {
+              webGpuReady = true;
+              useWebGpu = true;
+              updateBackendUI();
+              showToast("WebGPU accelerated!");
+            }
+          })
+          .catch((err) => {
+            canvasGpu.style.visibility = "";
+            canvasGpu.classList.add("hidden");
+            console.warn("WebGPU init fell back to CPU WASM:", err);
+            webGpuReady = false;
+            useWebGpu = false;
+            updateBackendUI();
+          });
+      }
 
       // Controls wiring
       modeGpuBtn.addEventListener("click", () => {
@@ -1418,7 +1435,12 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,545)\\blur6\\t(0,25
       requestAnimationFrame(tick);
     }
 
-    boot();
+    boot().catch((err) => {
+      console.error("subrs boot failed:", err);
+      overlayText.textContent = "Failed to start subrs: " + (err?.message || err);
+      backendPill.innerHTML = `<span class="dot"></span>Boot Error`;
+      backendPill.className = "pill warn";
+    });
   </script>
 </body>
 </html>
