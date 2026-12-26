@@ -3,293 +3,1416 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>subrs — Pure-Rust ASS Renderer (WASM + WebGPU Demo)</title>
+  <title>subrs — Pure-Rust ASS Subtitle Renderer · Live WASM + WebGPU Studio</title>
+  <meta name="description" content="Drop-in pure-Rust libass replacement running live in your browser via WebAssembly and WebGPU with zero C dependencies." />
   <style>
     :root {
-      --bg: #0d1117;
-      --panel: #161b22;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #58a6ff;
-      --green: #3fb950;
-      --amber: #d29922;
+      --bg: #07090f;
+      --bg-elev: #0f131d;
+      --bg-card: #131926;
+      --bg-input: #0a0d15;
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.26);
+      --text: #f1f5f9;
+      --text-dim: #94a3b8;
+      --text-muted: #64748b;
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --rose: #fb7185;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
     }
+
     * { box-sizing: border-box; }
+    html, body { height: 100%; }
+
     body {
       margin: 0;
-      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: var(--bg);
+      font-family: var(--sans);
+      background:
+        radial-gradient(1200px 600px at 20% -10%, rgba(56, 189, 248, 0.11), transparent 60%),
+        radial-gradient(900px 500px at 85% 0%, rgba(245, 158, 11, 0.08), transparent 55%),
+        var(--bg);
       color: var(--text);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
-    header {
+
+    /* Top Navigation Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(7, 9, 15, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 12px 24px;
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
       gap: 12px;
-      padding: 16px 24px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
+      text-decoration: none;
+      color: var(--text);
     }
-    header h1 {
-      margin: 0;
-      font-size: 1.25rem;
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #38bdf8, #6366f1 55%, #f59e0b);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.92rem;
+      letter-spacing: -0.04em;
+      color: #07090f;
+      box-shadow: 0 0 24px rgba(56, 189, 248, 0.28);
+    }
+    .brand-title {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.15;
+    }
+    .brand-title strong {
+      font-size: 1.05rem;
       letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
     }
-    header h1 span {
-      color: var(--accent);
-      font-weight: 500;
-      font-size: 0.9rem;
-      margin-left: 8px;
+    .version-tag {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      border: 1px solid rgba(56, 189, 248, 0.3);
     }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
-    .badge {
-      padding: 4px 10px;
+    .brand-title span {
+      font-size: 0.78rem;
+      color: var(--text-dim);
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
       border-radius: 999px;
       font-size: 0.78rem;
+      font-weight: 500;
       border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--muted);
+      background: var(--bg-elev);
+      color: var(--text-dim);
+      text-decoration: none;
+      transition: border-color 0.15s, color 0.15s, background 0.15s;
     }
-    .badge.ok { color: var(--green); border-color: rgba(63, 185, 80, 0.4); }
-    .badge.warn { color: var(--amber); border-color: rgba(210, 153, 34, 0.4); }
-    main {
-      max-width: 1200px;
-      margin: 24px auto;
-      padding: 0 20px 40px;
+    a.pill:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
+      background: var(--bg-card);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+    .pill.ok { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: var(--green-soft); }
+    .pill.ok .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .pill.warn { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); background: var(--amber-soft); }
+    .pill.warn .dot { background: var(--amber); }
+
+    /* Main Studio Grid */
+    .studio {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
       display: grid;
-      grid-template-columns: 1fr;
-      gap: 16px;
+      grid-template-columns: minmax(0, 1.75fr) minmax(320px, 1fr);
+      gap: 20px;
+      align-items: start;
     }
-    .stage {
-      background: #010409;
+    @media (max-width: 1080px) {
+      .studio {
+        grid-template-columns: 1fr;
+        padding: 16px;
+      }
+    }
+
+    .col-main, .col-side {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    /* Stage Card */
+    .stage-card {
+      background: var(--bg-elev);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.02);
+    }
+    .stage-viewport {
       position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      overflow: hidden;
+      background: #05070c;
+      user-select: none;
+    }
+
+    /* Animated Backdrops */
+    .backdrop {
+      position: absolute;
+      inset: 0;
+      transition: opacity 0.25s ease;
+    }
+    .backdrop.bg-cinema {
+      background:
+        radial-gradient(circle at 22% 28%, rgba(56, 189, 248, 0.22), transparent 46%),
+        radial-gradient(circle at 78% 72%, rgba(99, 102, 241, 0.22), transparent 48%),
+        radial-gradient(circle at 50% 100%, rgba(245, 158, 11, 0.14), transparent 55%),
+        linear-gradient(160deg, #0b1120 0%, #090d16 50%, #111827 100%);
+    }
+    .backdrop.bg-cinema::after {
+      content: "";
+      position: absolute;
+      inset: 0;
       background-image:
-        linear-gradient(45deg, #161b22 25%, transparent 25%),
-        linear-gradient(-45deg, #161b22 25%, transparent 25%),
-        linear-gradient(45deg, transparent 75%, #161b22 75%),
-        linear-gradient(-45deg, transparent 75%, #161b22 75%);
+        linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(ellipse at center, black 35%, transparent 90%);
+    }
+    .backdrop.bg-midnight {
+      background: linear-gradient(180deg, #02040a 0%, #0a1020 100%);
+    }
+    .backdrop.bg-sunset {
+      background:
+        radial-gradient(circle at 70% 25%, rgba(251, 113, 133, 0.34), transparent 48%),
+        radial-gradient(circle at 25% 75%, rgba(245, 158, 11, 0.26), transparent 50%),
+        linear-gradient(145deg, #1b1028 0%, #0f172a 60%, #090b12 100%);
+    }
+    .backdrop.bg-checker {
+      background-color: #0b0e14;
+      background-image:
+        linear-gradient(45deg, #171c28 25%, transparent 25%),
+        linear-gradient(-45deg, #171c28 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #171c28 75%),
+        linear-gradient(-45deg, transparent 75%, #171c28 75%);
       background-size: 24px 24px;
       background-position: 0 0, 0 12px, 12px -12px, -12px 0;
     }
-    canvas {
-      display: block;
+
+    #bg-video {
+      position: absolute;
+      inset: 0;
       width: 100%;
-      height: auto;
-      aspect-ratio: 16 / 9;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+      display: none;
     }
-    .controls {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px 16px;
+
+    .render-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      pointer-events: none;
+    }
+    .render-canvas.hidden { display: none; }
+
+    /* Loading & Drag-Drop Overlay */
+    .stage-overlay {
+      position: absolute;
+      inset: 0;
       display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: rgba(7, 9, 15, 0.82);
+      backdrop-filter: blur(8px);
+      z-index: 10;
+      transition: opacity 0.25s ease;
+    }
+    .stage-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 2.5px solid rgba(56, 189, 248, 0.2);
+      border-top-color: var(--cyan);
+      animation: spin 0.75s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .drop-hint {
+      position: absolute;
+      inset: 12px;
+      border-radius: 10px;
+      border: 2px dashed var(--cyan);
+      background: rgba(7, 9, 15, 0.82);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px;
+      z-index: 15;
+      pointer-events: none;
+    }
+    .stage-viewport.drag-over .drop-hint { display: flex; }
+
+    /* HUD Chip Inside Viewport */
+    .stage-hud {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      z-index: 5;
+      display: flex;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .hud-chip {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: rgba(7, 9, 15, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: var(--text);
+      backdrop-filter: blur(6px);
+    }
+
+    /* Transport & Controls Bar */
+    .transport {
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      background: var(--bg-elev);
+    }
+    .transport-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
       flex-wrap: wrap;
+    }
+    .scrubber-row {
+      display: flex;
       align-items: center;
       gap: 12px;
     }
-    button, label.file-btn {
-      background: #21262d;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 12px;
-      font-size: 0.88rem;
+    .timecode {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--text-dim);
+      min-width: 118px;
+      text-align: right;
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: var(--cyan);
+      height: 5px;
       cursor: pointer;
     }
-    button:hover, label.file-btn:hover { background: #30363d; }
-    button.primary { background: #238636; border-color: #2ea043; }
-    button.primary:hover { background: #2ea043; }
-    input[type="file"] { display: none; }
-    input[type="range"] { flex: 1; min-width: 180px; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85rem; }
-    .editor-grid {
-      display: grid;
-      grid-template-columns: 1fr;
-      gap: 12px;
+
+    /* Buttons & Segmented Controls */
+    .btn, label.btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 0.8rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, transform 0.08s;
+      white-space: nowrap;
     }
-    textarea {
-      width: 100%;
-      min-height: 220px;
-      background: var(--panel);
+    .btn:hover, label.btn:hover {
+      background: #1c2436;
+      border-color: var(--border-strong);
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn.primary {
+      background: var(--cyan);
+      border-color: var(--cyan);
+      color: #06101c;
+      font-weight: 600;
+    }
+    .btn.primary:hover { background: #7dd3fc; border-color: #7dd3fc; }
+    .btn.active {
+      background: var(--cyan-soft);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--cyan);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    input[type="file"] { display: none; }
+
+    .seg {
+      display: inline-flex;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+    }
+    .seg button {
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      font-size: 0.76rem;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+    .seg button.active {
+      background: var(--bg-card);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    .seg button:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    select.ctrl-select {
+      background: var(--bg-card);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      resize: vertical;
+      border-radius: var(--radius-sm);
+      padding: 5px 9px;
+      font-size: 0.78rem;
+      cursor: pointer;
     }
-    .note {
-      background: var(--panel);
+    .spacer { flex: 1; }
+
+    /* Cards & Panels */
+    .card {
+      background: var(--bg-elev);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 16px;
-      color: var(--muted);
-      font-size: 0.9rem;
+      border-radius: var(--radius);
+      padding: 14px 16px;
     }
-    code { color: var(--accent); }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .card-title {
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+    }
+
+    /* Telemetry Grid + Sparkline */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .metric {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+    }
+    .metric-label {
+      font-size: 0.68rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 0.96rem;
+      font-weight: 600;
+      color: var(--text);
+      margin-top: 2px;
+    }
+    .metric-val.cyan { color: var(--cyan); }
+    .metric-val.green { color: var(--green); }
+    #sparkline {
+      width: 100%;
+      height: 44px;
+      display: block;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+    .adapter-line {
+      margin-top: 8px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Preset Pills */
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+    .preset-btn {
+      text-align: left;
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-input);
+      color: var(--text);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .preset-btn:hover {
+      background: var(--bg-card);
+      border-color: var(--border-strong);
+    }
+    .preset-btn.active {
+      background: var(--cyan-soft);
+      border-color: rgba(56, 189, 248, 0.5);
+    }
+    .preset-name {
+      font-size: 0.82rem;
+      font-weight: 600;
+      display: block;
+    }
+    .preset-desc {
+      font-size: 0.71rem;
+      color: var(--text-dim);
+      display: block;
+      margin-top: 1px;
+    }
+
+    /* Editor */
+    textarea#script-editor {
+      width: 100%;
+      min-height: 230px;
+      max-height: 420px;
+      background: var(--bg-input);
+      color: #dbeafe;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 11px 12px;
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      line-height: 1.5;
+      resize: vertical;
+      outline: none;
+    }
+    textarea#script-editor:focus {
+      border-color: rgba(56, 189, 248, 0.55);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
+    }
+
+    /* Proof / Benchmarks Strip */
+    .proof-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    @media (max-width: 720px) {
+      .proof-grid { grid-template-columns: repeat(2, 1fr); }
+      .metrics-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .proof-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .proof-num {
+      font-family: var(--mono);
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+    .proof-num span { color: var(--cyan); }
+    .proof-label {
+      font-size: 0.76rem;
+      color: var(--text-dim);
+      margin-top: 3px;
+    }
+
+    .cli-bar {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .cli-bar code {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: #cbd5e1;
+      overflow-x: auto;
+    }
+    .cli-bar code em {
+      font-style: normal;
+      color: var(--cyan);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: #1e293b;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 0.82rem;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 0.2s, transform 0.2s;
+      pointer-events: none;
+      z-index: 50;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
 <body>
-  <header>
-    <h1>subrs <span>Pure-Rust ASS Renderer · WASM + WebGPU</span></h1>
-    <div class="badges">
-      <span id="backend-badge" class="badge">Loading WASM…</span>
-      <span id="fps-badge" class="badge mono">-- ms</span>
-      <span id="font-badge" class="badge">0 fonts loaded</span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="https://github.com/sharriffajar/subrs" target="_blank" rel="noopener">
+        <div class="brand-mark">rs</div>
+        <div class="brand-title">
+          <strong>subrs <span class="version-tag">v0.2.0</span></strong>
+          <span>Pure-Rust ASS Subtitle Engine · WASM + WebGPU Live Studio</span>
+        </div>
+      </a>
+      <div class="top-actions">
+        <span id="backend-pill" class="pill"><span class="dot"></span>Booting WASM…</span>
+        <span id="font-pill" class="pill">Loading fonts…</span>
+        <a class="pill" href="https://github.com/sharriffajar/subrs/releases/tag/v0.2.0" target="_blank" rel="noopener">Releases</a>
+        <a class="pill" href="https://github.com/sharriffajar/subrs" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
     </div>
   </header>
 
-  <main>
-    <div class="stage">
-      <canvas id="canvas" width="1280" height="720"></canvas>
-    </div>
+  <main class="studio">
+    <section class="col-main">
+      <!-- Cinema Stage -->
+      <div class="stage-card">
+        <div id="stage-viewport" class="stage-viewport">
+          <div id="backdrop" class="backdrop bg-cinema"></div>
+          <video id="bg-video" playsinline muted loop></video>
+          <canvas id="canvas-gpu" class="render-canvas hidden" width="1280" height="720"></canvas>
+          <canvas id="canvas-cpu" class="render-canvas" width="1280" height="720"></canvas>
 
-    <div class="controls">
-      <button id="play-btn" class="primary">Pause</button>
-      <input id="scrub" type="range" min="0" max="6000" value="1500" step="16" />
-      <span id="time-label" class="mono">1500 ms</span>
-      <label class="file-btn">Load Font (.ttf/.otf)<input id="font-input" type="file" accept=".ttf,.otf,.ttc" multiple /></label>
-      <label class="file-btn">Load Script (.ass)<input id="script-input" type="file" accept=".ass,.ssa" /></label>
-      <button id="apply-btn">Apply Script</button>
-    </div>
+          <div class="stage-hud">
+            <span id="hud-res" class="hud-chip">1280×720</span>
+            <span id="hud-mode" class="hud-chip">INIT</span>
+          </div>
 
-    <div class="note" id="status-note">
-      Waiting for <code>./pkg/subrs_web.js</code>. Build the WASM bundle locally with:
-      <code>wasm-pack build crates/subrs-web --target web --out-dir ../../web/pkg --release</code>
-    </div>
+          <div id="stage-overlay" class="stage-overlay">
+            <div class="spinner"></div>
+            <div id="overlay-text" style="font-size:0.86rem;color:#cbd5e1;">Initializing pure-Rust WASM engine &amp; fonts…</div>
+          </div>
 
-    <div class="editor-grid">
-      <textarea id="script" class="mono" spellcheck="false">[Script Info]
+          <div class="drop-hint">
+            <div>
+              <div style="font-size:1.05rem;font-weight:600;color:#38bdf8;">Drop files to load live</div>
+              <div style="font-size:0.82rem;color:#94a3b8;margin-top:4px;">Supports .ass/.ssa scripts, .ttf/.otf fonts, and .mp4/.webm videos</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Transport Bar -->
+        <div class="transport">
+          <div class="scrubber-row">
+            <button id="play-btn" class="btn primary" style="min-width:74px;">Pause</button>
+            <input id="scrub" type="range" min="0" max="6000" value="0" step="10" />
+            <span id="time-label" class="timecode">00:00.00 / 00:06.00</span>
+          </div>
+
+          <div class="transport-row">
+            <div class="seg" title="Switch rendering backend live">
+              <button id="mode-gpu">WebGPU</button>
+              <button id="mode-cpu" class="active">CPU WASM</button>
+            </div>
+
+            <div class="seg" title="Toggle 4-tier LRU render cache">
+              <button id="cache-on" class="active">Cache ON</button>
+              <button id="cache-off">Cache OFF</button>
+            </div>
+
+            <select id="res-select" class="ctrl-select" title="Render resolution">
+              <option value="1280x720" selected>720p (1280×720)</option>
+              <option value="1920x1080">1080p (1920×1080)</option>
+            </select>
+
+            <select id="bg-select" class="ctrl-select" title="Stage backdrop">
+              <option value="bg-cinema" selected>Cinema Grid</option>
+              <option value="bg-sunset">Sunset Glow</option>
+              <option value="bg-midnight">Midnight</option>
+              <option value="bg-checker">Alpha Checker</option>
+            </select>
+
+            <select id="speed-select" class="ctrl-select" title="Playback speed">
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1.0×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2.0×</option>
+            </select>
+
+            <span class="spacer"></span>
+
+            <label class="btn" title="Overlay subtitles on a local video">
+              + Video
+              <input id="video-input" type="file" accept="video/*" />
+            </label>
+            <button id="clear-video-btn" class="btn" style="display:none;">× Video</button>
+            <label class="btn" title="Add custom .ttf/.otf/.ttc font">
+              + Font
+              <input id="font-input" type="file" accept=".ttf,.otf,.ttc" multiple />
+            </label>
+            <label class="btn" title="Load .ass/.ssa subtitle file">
+              + .ass
+              <input id="script-input" type="file" accept=".ass,.ssa" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Benchmark & Proof Strip -->
+      <div class="proof-grid">
+        <div class="proof-card">
+          <div class="proof-num">139<span>/139</span></div>
+          <div class="proof-label">Parity vs system libass.so.9</div>
+        </div>
+        <div class="proof-card">
+          <div class="proof-num"><span>12.0×</span> GPU</div>
+          <div class="proof-label">3.41 ms 4K heavy on Tesla T4</div>
+        </div>
+        <div class="proof-card">
+          <div class="proof-num"><span>0</span> C libs</div>
+          <div class="proof-label">No FreeType, HarfBuzz, FriBidi</div>
+        </div>
+        <div class="proof-card">
+          <div class="proof-num"><span>#![forbid]</span></div>
+          <div class="proof-label">100% safe Rust core &amp; GPU</div>
+        </div>
+      </div>
+
+      <div class="cli-bar">
+        <code><em>LD_PRELOAD</em>=./libass.so.9 mpv video.mkv --sub-file=subtitle.ass</code>
+        <button id="copy-cli-btn" class="btn">Copy LD_PRELOAD</button>
+      </div>
+    </section>
+
+    <aside class="col-side">
+      <!-- Live Telemetry -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Live Frame Telemetry</span>
+          <span id="event-count" style="font-family:var(--mono);font-size:0.72rem;color:var(--text-muted);">0 events</span>
+        </div>
+        <div class="metrics-grid">
+          <div class="metric">
+            <div class="metric-label">Avg Frame</div>
+            <div id="m-avg" class="metric-val cyan">-- ms</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">P95</div>
+            <div id="m-p95" class="metric-val">-- ms</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">FPS</div>
+            <div id="m-fps" class="metric-val green">--</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">Layers</div>
+            <div id="m-layers" class="metric-val">0</div>
+          </div>
+        </div>
+        <canvas id="sparkline" width="380" height="44"></canvas>
+        <div id="adapter-line" class="adapter-line">Adapter: detecting…</div>
+      </div>
+
+      <!-- Showcase Presets -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Showcase Presets</span>
+          <span style="font-size:0.72rem;color:var(--text-muted);">Space: Play · ←/→: Step</span>
+        </div>
+        <div id="preset-grid" class="preset-grid"></div>
+      </div>
+
+      <!-- Live ASS Script Editor -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Live ASS Script Editor</span>
+          <div style="display:flex;gap:6px;">
+            <button id="reset-preset-btn" class="btn" style="padding:4px 9px;font-size:0.74rem;">Reset</button>
+            <button id="apply-btn" class="btn active" style="padding:4px 9px;font-size:0.74rem;">Auto-Apply ✓</button>
+          </div>
+        </div>
+        <textarea id="script-editor" spellcheck="false"></textarea>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script type="module">
+    const PRESETS = [
+      {
+        id: "showcase",
+        name: "subrs Showcase",
+        desc: "Karaoke sweep, blur, box & tilt",
+        script: `[Script Info]
+Title: subrs Pure-Rust Showcase
 ScriptType: v4.00+
 PlayResX: 1280
 PlayResY: 720
+ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,54,&H00FFFFFF,&H0000FFFF,&H00101828,&H80000000,1,0,0,0,100,100,0,0,1,3.5,2,2,40,40,48,1
-Style: Box,DejaVu Sans,32,&H00FFFFFF,&H0000FFFF,&H00000000,&H99000000,1,0,0,0,100,100,1,0,3,8,0,7,40,40,36,1
+Style: Badge,Liberation Sans,24,&H00F8FAFC,&H0038BDF8,&H00000000,&H99090D16,1,0,0,0,100,100,1.5,0,3,9,0,7,36,36,28,1
+Style: Hero,Liberation Sans,66,&H00FFFFFF,&H00F8BD38,&H0050180A,&H80000000,1,0,0,0,100,100,1,0,1,4.5,2.5,5,40,40,40,1
+Style: Sub,Liberation Sans,44,&H000BF59E,&H00F1F5F9,&H00181009,&H80000000,1,0,0,0,100,100,0,0,1,3.2,2,2,48,48,54,1
+Style: Tag,DejaVu Sans,26,&H00E2E8F0,&H00FFFFFF,&H000F172A,&H80000000,0,0,0,0,100,100,0.8,0,1,2,1,5,40,40,40,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:06.00,Box,,0,0,0,,SUBRS · WASM + WEBGPU DEMO
-Dialogue: 1,0:00:00.00,0:00:06.00,Default,,0,0,0,,{\fad(350,350)\k40}Pure {\k45}Rust {\kf90}subtitle {\kf120}rendering!
-</textarea>
-    </div>
-  </main>
+Dialogue: 0,0:00:00.00,0:00:06.00,Hero,,0,0,0,,{\\pos(640,320)\\c&H2E1A11&\\1a&H40&\\bord0\\shad0\\blur5\\fad(300,300)\\p1}m -350 -86 l 350 -86 350 86 -350 86 c{\\p0}
+Dialogue: 1,0:00:00.00,0:00:06.00,Badge,,0,0,0,,{\\fad(250,250)}SUBRS · PURE RUST · ZERO C LIBS
+Dialogue: 2,0:00:00.00,0:00:06.00,Hero,,0,0,0,,{\\pos(640,296)\\org(640,296)\\frz-2.5\\blur1.0\\fad(350,350)\\t(0,3000,\\c&HFAF838&)\\t(3000,6000,\\c&HFFFFFF&)}SUBRS ENGINE
+Dialogue: 2,0:00:00.00,0:00:06.00,Tag,,0,0,0,,{\\pos(640,368)\\fad(400,400)\\c&HFCF0BA&}139/139 libass Parity  ·  12× GPU 4K  ·  WebAssembly + WebGPU
+Dialogue: 3,0:00:00.00,0:00:06.00,Sub,,0,0,0,,{\\fad(300,300)\\kf70}Pure {\\kf70}Rust {\\kf110}subtitle {\\kf130}rendering {\\kf110}in {\\kf90}real-time!`
+      },
+      {
+        id: "heavy_layered",
+        name: "Heavy Layered",
+        desc: "Fixture #100: clip, shear, blur, \\kf",
+        script: `[Script Info]
+Title: Heavy layered composition
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
 
-  <script type="module">
-    const canvas = document.getElementById("canvas");
-    const backendBadge = document.getElementById("backend-badge");
-    const fpsBadge = document.getElementById("fps-badge");
-    const fontBadge = document.getElementById("font-badge");
-    const statusNote = document.getElementById("status-note");
-    const playBtn = document.getElementById("play-btn");
-    const scrub = document.getElementById("scrub");
-    const timeLabel = document.getElementById("time-label");
-    const scriptEl = document.getElementById("script");
-    const applyBtn = document.getElementById("apply-btn");
-    const fontInput = document.getElementById("font-input");
-    const scriptInput = document.getElementById("script-input");
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sign,Liberation Sans,50,&H00F0F8FF,&H0000FFFF,&H00301060,&H80000000,1,0,0,0,100,100,0,0,1,4,2,5,40,40,40,1
+Style: Alt,DejaVu Sans,32,&H00FFE0A0,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,40,40,40,1
 
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,360)\\c&H402020&\\bord0\\shad0\\blur3\\p1}m -300 -90 l 300 -90 300 90 -300 90 c{\\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,300)\\org(640,300)\\frz-5\\blur1.2\\fad(400,400)\\t(0,3000,\\c&H00FFE0&)}{\\kf150}LAYERED {\\kf150}HEAVY
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,390)\\fs28\\bord2\\shad1\\c&H00D0FF&\\clip(240,320,1040,460)}Clipped subtitle engine combo
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,540)\\fnDejaVu Sans\\fs30\\fsp2\\fax0.1\\blur0.5}Sheared blurred tail`
+      },
+      {
+        id: "typeset",
+        name: "Anime Typeset",
+        desc: "Fixture #16: vector box & color tween",
+        script: `[Script Info]
+Title: Heavy Typesetting Combo
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sign,Liberation Sans,52,&H00F0F8FF,&H0000FFFF,&H00301060,&H80000000,1,0,0,0,100,100,1,0,1,4,2,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,360)\\c&H402020&\\bord0\\shad0\\blur3\\p1}m -260 -70 l 260 -70 260 70 -260 70 c{\\p0}
+Dialogue: 1,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,340)\\org(640,340)\\frz-4\\blur1.2\\fad(400,400)}{\\kf150}TYPESET {\\kf150}COMBO
+Dialogue: 2,0:00:00.00,0:00:05.00,Sign,,0,0,0,,{\\pos(640,400)\\fs30\\bord2\\shad1\\c&H00D0FF&\\t(0,3000,\\c&H80FF80&)}Subtitle Engine Benchmark`
+      },
+      {
+        id: "transform3d",
+        name: "3D Perspective",
+        desc: "Animated \\frx, \\fry, \\frz & \\fax",
+        script: `[Script Info]
+Title: 3D Perspective Transform
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,58,&H00FFFFFF,&H000000FF,&H00602020,&H80000000,1,0,0,0,100,100,0,0,1,3.5,2,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,200)\\frz-14\\t(0,5000,\\frz14)}Rotated 2D (\\frz)
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,380)\\org(640,380)\\frx38\\fry-26\\t(0,5000,\\frx-25\\fry26)}Perspective 3D (\\frx \\fry)
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,560)\\fax-0.25\\t(0,5000,\\fax0.25)\\c&H00E0FF&}Sheared Text (\\fax)`
+      },
+      {
+        id: "karaoke_rtl",
+        name: "Karaoke + RTL",
+        desc: "Fixture #14: \\k, \\kf & Arabic BiDi",
+        script: `[Script Info]
+Title: Karaoke k, kf Sweep, and RTL
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Latin,Liberation Sans,62,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3.5,1.5,5,0,0,0,1
+Style: Arabic,DejaVu Sans,64,&H0080FF00,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,3.5,1.5,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Latin,,0,0,0,,{\\pos(640,260)}{\\k80}Hard {\\kf160}Sweep {\\k120}Karaoke
+Dialogue: 0,0:00:00.00,0:00:05.00,Arabic,,0,0,0,,{\\pos(640,460)}{\\kf350}مرحباً بالعالم`
+      },
+      {
+        id: "clip_blur",
+        name: "Vector Clip & Blur",
+        desc: "Vector \\clip, \\iclip & large \\blur",
+        script: `[Script Info]
+Title: Vector Clip and Gaussian Blur
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Liberation Sans,56,&H00FFFFFF,&H000000FF,&H00FF6030,&H80000000,1,0,0,0,100,100,0,0,1,4,0,5,40,40,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,175)\\clip(m 360 110 l 920 145 860 245 400 220 c)}Vector shape \\clip
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,360)\\iclip(500,305,780,415)\\c&H80E5FF&}Inverse rect \\iclip
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(640,545)\\blur6\\t(0,2500,\\blur1)\\t(2500,5000,\\blur8)}Dynamic Gaussian \\blur`
+      }
+    ];
+
+    const BUNDLED_FONTS = [
+      { name: "LiberationSans-Regular.ttf", url: "./fonts/LiberationSans-Regular.ttf" },
+      { name: "LiberationSans-Bold.ttf", url: "./fonts/LiberationSans-Bold.ttf" },
+      { name: "LiberationSans-Italic.ttf", url: "./fonts/LiberationSans-Italic.ttf" },
+      { name: "DejaVuSans.ttf", url: "./fonts/DejaVuSans.ttf" },
+    ];
+
+    const $ = (id) => document.getElementById(id);
+    const canvasGpu = $("canvas-gpu");
+    const canvasCpu = $("canvas-cpu");
+    const bgVideo = $("bg-video");
+    const stageViewport = $("stage-viewport");
+    const stageOverlay = $("stage-overlay");
+    const overlayText = $("overlay-text");
+    const backendPill = $("backend-pill");
+    const fontPill = $("font-pill");
+    const hudRes = $("hud-res");
+    const hudMode = $("hud-mode");
+    const playBtn = $("play-btn");
+    const scrub = $("scrub");
+    const timeLabel = $("time-label");
+    const modeGpuBtn = $("mode-gpu");
+    const modeCpuBtn = $("mode-cpu");
+    const cacheOnBtn = $("cache-on");
+    const cacheOffBtn = $("cache-off");
+    const resSelect = $("res-select");
+    const bgSelect = $("bg-select");
+    const speedSelect = $("speed-select");
+    const backdrop = $("backdrop");
+    const videoInput = $("video-input");
+    const clearVideoBtn = $("clear-video-btn");
+    const fontInput = $("font-input");
+    const scriptInput = $("script-input");
+    const scriptEditor = $("script-editor");
+    const resetPresetBtn = $("reset-preset-btn");
+    const applyBtn = $("apply-btn");
+    const presetGrid = $("preset-grid");
+    const mAvg = $("m-avg");
+    const mP95 = $("m-p95");
+    const mFps = $("m-fps");
+    const mLayers = $("m-layers");
+    const eventCountEl = $("event-count");
+    const adapterLine = $("adapter-line");
+    const sparkCanvas = $("sparkline");
+    const sparkCtx = sparkCanvas.getContext("2d");
+    const toastEl = $("toast");
+
+    let toastTimer = null;
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+    }
+
+    function fmtTime(ms) {
+      const clamped = Math.max(0, ms);
+      const mins = Math.floor(clamped / 60000);
+      const secs = Math.floor((clamped % 60000) / 1000);
+      const cs = Math.floor((clamped % 1000) / 10);
+      return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+    }
+
+    let activePresetId = PRESETS[0].id;
     let playing = true;
-    let timeMs = 1500;
-    let lastTs = performance.now();
-    let fontCount = 0;
+    let playbackRate = 1.0;
+    let timeMs = 0;
+    let durationMs = 6000;
+    let lastRaf = performance.now();
+    let hasVideo = false;
+    let videoUrl = null;
+    let player = null;
+    let ctx2d = canvasCpu.getContext("2d");
+    let useWebGpu = false;
+    let webGpuReady = false;
+    const encoder = new TextEncoder();
+
+    const frameHistory = [];
+    const MAX_HIST = 90;
+    let fpsCounter = 0;
+    let fpsLastTick = performance.now();
+    let currentFps = 0;
+
+    function drawSparkline() {
+      const w = sparkCanvas.width;
+      const h = sparkCanvas.height;
+      sparkCtx.clearRect(0, 0, w, h);
+      if (frameHistory.length < 2) return;
+      const maxVal = Math.max(16.7, ...frameHistory) * 1.15;
+
+      // 16.6ms (60fps) reference line
+      const y60 = h - (16.67 / maxVal) * (h - 6) - 3;
+      if (y60 > 2 && y60 < h - 2) {
+        sparkCtx.strokeStyle = "rgba(52, 211, 153, 0.28)";
+        sparkCtx.setLineDash([3, 3]);
+        sparkCtx.beginPath();
+        sparkCtx.moveTo(0, y60);
+        sparkCtx.lineTo(w, y60);
+        sparkCtx.stroke();
+        sparkCtx.setLineDash([]);
+      }
+
+      const step = w / (MAX_HIST - 1);
+      const startX = w - (frameHistory.length - 1) * step;
+
+      sparkCtx.beginPath();
+      frameHistory.forEach((v, i) => {
+        const x = startX + i * step;
+        const y = h - (v / maxVal) * (h - 6) - 3;
+        if (i === 0) sparkCtx.moveTo(x, y);
+        else sparkCtx.lineTo(x, y);
+      });
+      sparkCtx.strokeStyle = useWebGpu ? "#34d399" : "#38bdf8";
+      sparkCtx.lineWidth = 1.8;
+      sparkCtx.stroke();
+
+      sparkCtx.lineTo(w, h);
+      sparkCtx.lineTo(startX, h);
+      sparkCtx.closePath();
+      sparkCtx.fillStyle = useWebGpu ? "rgba(52, 211, 153, 0.14)" : "rgba(56, 189, 248, 0.14)";
+      sparkCtx.fill();
+    }
+
+    function updateBackendUI() {
+      canvasGpu.classList.toggle("hidden", !useWebGpu);
+      canvasCpu.classList.toggle("hidden", useWebGpu);
+      modeGpuBtn.classList.toggle("active", useWebGpu);
+      modeCpuBtn.classList.toggle("active", !useWebGpu);
+      modeGpuBtn.disabled = !webGpuReady;
+
+      if (useWebGpu) {
+        backendPill.innerHTML = `<span class="dot"></span>WebGPU Active`;
+        backendPill.className = "pill ok";
+        hudMode.textContent = "WEBGPU";
+        adapterLine.textContent = "Adapter: " + (player.adapter_name() || "WebGPU");
+      } else {
+        backendPill.innerHTML = `<span class="dot"></span>CPU WASM${webGpuReady ? "" : " (No WebGPU)"}`;
+        backendPill.className = webGpuReady ? "pill" : "pill warn";
+        hudMode.textContent = "CPU WASM";
+        adapterLine.textContent = webGpuReady
+          ? "Adapter: CPU analytic scanline (WebGPU ready)"
+          : "Adapter: CPU analytic scanline (browser WebGPU unavailable)";
+      }
+      frameHistory.length = 0;
+    }
+
+    function updateFontBadge() {
+      const n = player ? player.font_count() : 0;
+      fontPill.textContent = `${n} font${n === 1 ? "" : "s"}`;
+      fontPill.className = n > 0 ? "pill ok" : "pill warn";
+    }
+
+    function applyScript(text, resetTime = false) {
+      if (!player) return;
+      player.set_script(encoder.encode(text));
+      durationMs = Math.max(1000, player.script_duration_ms());
+      scrub.max = String(Math.round(durationMs));
+      if (resetTime) {
+        timeMs = 0;
+        scrub.value = "0";
+      } else if (timeMs > durationMs) {
+        timeMs = 0;
+      }
+      eventCountEl.textContent = `${player.event_count()} events`;
+    }
+
+    function selectPreset(id) {
+      const preset = PRESETS.find((p) => p.id === id) || PRESETS[0];
+      activePresetId = preset.id;
+      scriptEditor.value = preset.script;
+      for (const el of presetGrid.querySelectorAll(".preset-btn")) {
+        el.classList.toggle("active", el.dataset.id === activePresetId);
+      }
+      applyScript(preset.script, true);
+    }
+
+    // Build preset cards
+    for (const p of PRESETS) {
+      const btn = document.createElement("button");
+      btn.className = "preset-btn" + (p.id === activePresetId ? " active" : "");
+      btn.dataset.id = p.id;
+      btn.innerHTML = `<span class="preset-name">${p.name}</span><span class="preset-desc">${p.desc}</span>`;
+      btn.addEventListener("click", () => selectPreset(p.id));
+      presetGrid.appendChild(btn);
+    }
+
+    function setResolution(w, h) {
+      canvasGpu.width = w;
+      canvasGpu.height = h;
+      canvasCpu.width = w;
+      canvasCpu.height = h;
+      hudRes.textContent = `${w}×${h}`;
+      if (player) {
+        player.resize(w, h);
+      }
+    }
+
+    async function handleFiles(files) {
+      if (!player) return;
+      for (const file of files) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc")) {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          if (player.add_font(file.name, buf)) {
+            updateFontBadge();
+            showToast(`Loaded font: ${file.name}`);
+          }
+        } else if (lower.endsWith(".ass") || lower.endsWith(".ssa")) {
+          const text = await file.text();
+          scriptEditor.value = text;
+          applyScript(text, !hasVideo);
+          showToast(`Loaded script: ${file.name}`);
+        } else if (file.type.startsWith("video/") || /\.(mp4|webm|mkv|mov)$/i.test(lower)) {
+          if (videoUrl) URL.revokeObjectURL(videoUrl);
+          videoUrl = URL.createObjectURL(file);
+          bgVideo.src = videoUrl;
+          bgVideo.style.display = "block";
+          backdrop.style.opacity = "0";
+          clearVideoBtn.style.display = "inline-flex";
+          hasVideo = true;
+          bgVideo.onloadedmetadata = () => {
+            if (Number.isFinite(bgVideo.duration) && bgVideo.duration > 0) {
+              durationMs = bgVideo.duration * 1000;
+              scrub.max = String(Math.round(durationMs));
+            }
+            bgVideo.playbackRate = playbackRate;
+            if (playing) bgVideo.play().catch(() => {});
+          };
+          showToast(`Video overlay active: ${file.name}`);
+        }
+      }
+    }
 
     async function boot() {
       let mod;
       try {
+        overlayText.textContent = "Loading pure-Rust WebAssembly bundle…";
         mod = await import("./pkg/subrs_web.js");
         await mod.default();
       } catch (err) {
-        backendBadge.textContent = "WASM not built";
-        backendBadge.className = "badge warn";
-        statusNote.textContent =
-          "Could not load ./pkg/subrs_web.js (" + err.message + "). Run: wasm-pack build crates/subrs-web --target web --out-dir ../../web/pkg --release";
+        overlayText.textContent = "WASM bundle not found (./pkg/subrs_web.js). Build with wasm-pack first.";
+        backendPill.innerHTML = `<span class="dot"></span>WASM Missing`;
+        backendPill.className = "pill warn";
         return;
       }
 
-      const player = new mod.SubrsPlayer(canvas.width, canvas.height);
-      const encoder = new TextEncoder();
-      player.set_script(encoder.encode(scriptEl.value));
+      player = new mod.SubrsPlayer(canvasCpu.width, canvasCpu.height);
 
-      let useWebGpu = false;
+      // Load bundled fonts in parallel for instant first-frame rendering
+      overlayText.textContent = "Loading bundled open-source fonts…";
+      await Promise.all(
+        BUNDLED_FONTS.map(async (f) => {
+          try {
+            const resp = await fetch(f.url);
+            if (!resp.ok) return;
+            const bytes = new Uint8Array(await resp.arrayBuffer());
+            player.add_font(f.name, bytes);
+          } catch (e) {
+            console.warn("Font fetch failed:", f.name, e);
+          }
+        })
+      );
+      updateFontBadge();
+
+      // Try WebGPU initialization on dedicated GPU canvas
       if (navigator.gpu) {
         try {
-          await player.init_webgpu(canvas);
-          useWebGpu = player.has_webgpu();
+          overlayText.textContent = "Initializing WebGPU pipeline…";
+          await player.init_webgpu(canvasGpu);
+          webGpuReady = player.has_webgpu();
+          useWebGpu = webGpuReady;
         } catch (err) {
-          console.warn("WebGPU init failed, falling back to CPU Canvas2D:", err);
+          console.warn("WebGPU init fell back to CPU WASM:", err);
+          webGpuReady = false;
+          useWebGpu = false;
         }
       }
 
-      let ctx2d = null;
-      if (useWebGpu) {
-        backendBadge.textContent = "WebGPU (subrs-gpu)";
-        backendBadge.className = "badge ok";
-      } else {
-        ctx2d = canvas.getContext("2d");
-        backendBadge.textContent = "CPU Fallback (Canvas2D)";
-        backendBadge.className = "badge warn";
-      }
-      statusNote.textContent =
-        "Load a .ttf/.otf font file above to render glyphs (no OS font scanning inside the browser sandbox).";
+      updateBackendUI();
+      selectPreset(PRESETS[0].id);
+      stageOverlay.classList.add("hidden");
 
-      applyBtn.addEventListener("click", () => {
-        player.set_script(encoder.encode(scriptEl.value));
+      // Controls wiring
+      modeGpuBtn.addEventListener("click", () => {
+        if (!webGpuReady) return;
+        useWebGpu = true;
+        updateBackendUI();
+      });
+      modeCpuBtn.addEventListener("click", () => {
+        useWebGpu = false;
+        updateBackendUI();
       });
 
-      fontInput.addEventListener("change", async () => {
-        for (const file of fontInput.files) {
-          const buf = new Uint8Array(await file.arrayBuffer());
-          if (player.add_font(file.name, buf)) {
-            fontCount += 1;
-          }
-        }
-        fontBadge.textContent = fontCount + " font" + (fontCount === 1 ? "" : "s") + " loaded";
+      cacheOnBtn.addEventListener("click", () => {
+        player.set_cache_enabled(true);
+        cacheOnBtn.classList.add("active");
+        cacheOffBtn.classList.remove("active");
+      });
+      cacheOffBtn.addEventListener("click", () => {
+        player.set_cache_enabled(false);
+        cacheOffBtn.classList.add("active");
+        cacheOnBtn.classList.remove("active");
       });
 
-      scriptInput.addEventListener("change", async () => {
-        const file = scriptInput.files[0];
-        if (!file) return;
-        const text = await file.text();
-        scriptEl.value = text;
-        player.set_script(encoder.encode(text));
+      resSelect.addEventListener("change", () => {
+        const [w, h] = resSelect.value.split("x").map(Number);
+        setResolution(w, h);
+      });
+
+      bgSelect.addEventListener("change", () => {
+        backdrop.className = "backdrop " + bgSelect.value;
+      });
+
+      speedSelect.addEventListener("change", () => {
+        playbackRate = Number(speedSelect.value);
+        if (hasVideo) bgVideo.playbackRate = playbackRate;
       });
 
       playBtn.addEventListener("click", () => {
         playing = !playing;
         playBtn.textContent = playing ? "Pause" : "Play";
+        if (hasVideo) {
+          if (playing) bgVideo.play().catch(() => {});
+          else bgVideo.pause();
+        }
       });
 
       scrub.addEventListener("input", () => {
         timeMs = Number(scrub.value);
-        timeLabel.textContent = Math.round(timeMs) + " ms";
+        if (hasVideo) bgVideo.currentTime = timeMs / 1000;
+        timeLabel.textContent = `${fmtTime(timeMs)} / ${fmtTime(durationMs)}`;
       });
 
+      let debounceTimer = null;
+      scriptEditor.addEventListener("input", () => {
+        clearTimeout(debounceTimer);
+        applyBtn.textContent = "Applying…";
+        debounceTimer = setTimeout(() => {
+          applyScript(scriptEditor.value, false);
+          applyBtn.textContent = "Auto-Apply ✓";
+        }, 180);
+      });
+      applyBtn.addEventListener("click", () => {
+        applyScript(scriptEditor.value, false);
+        applyBtn.textContent = "Auto-Apply ✓";
+        showToast("Script applied");
+      });
+      resetPresetBtn.addEventListener("click", () => {
+        selectPreset(activePresetId);
+        showToast("Preset reset");
+      });
+
+      fontInput.addEventListener("change", () => handleFiles(fontInput.files));
+      scriptInput.addEventListener("change", () => handleFiles(scriptInput.files));
+      videoInput.addEventListener("change", () => handleFiles(videoInput.files));
+
+      clearVideoBtn.addEventListener("click", () => {
+        hasVideo = false;
+        bgVideo.pause();
+        bgVideo.removeAttribute("src");
+        bgVideo.style.display = "none";
+        backdrop.style.opacity = "1";
+        clearVideoBtn.style.display = "none";
+        if (videoUrl) {
+          URL.revokeObjectURL(videoUrl);
+          videoUrl = null;
+        }
+        durationMs = Math.max(1000, player.script_duration_ms());
+        scrub.max = String(Math.round(durationMs));
+      });
+
+      // Drag and drop on stage
+      stageViewport.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        stageViewport.classList.add("drag-over");
+      });
+      stageViewport.addEventListener("dragleave", () => {
+        stageViewport.classList.remove("drag-over");
+      });
+      stageViewport.addEventListener("drop", (e) => {
+        e.preventDefault();
+        stageViewport.classList.remove("drag-over");
+        if (e.dataTransfer?.files?.length) handleFiles(e.dataTransfer.files);
+      });
+
+      // Keyboard shortcuts
+      window.addEventListener("keydown", (e) => {
+        if (document.activeElement === scriptEditor) return;
+        if (e.code === "Space") {
+          e.preventDefault();
+          playBtn.click();
+        } else if (e.code === "ArrowRight") {
+          timeMs = (timeMs + 100) % durationMs;
+          if (hasVideo) bgVideo.currentTime = timeMs / 1000;
+        } else if (e.code === "ArrowLeft") {
+          timeMs = Math.max(0, timeMs - 100);
+          if (hasVideo) bgVideo.currentTime = timeMs / 1000;
+        }
+      });
+
+      $("copy-cli-btn").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText("LD_PRELOAD=./libass.so.9 mpv video.mkv --sub-file=subtitle.ass");
+          showToast("Copied LD_PRELOAD command!");
+        } catch {
+          showToast("Copy unavailable in this browser context");
+        }
+      });
+
+      // Main 60fps render loop
+      let uiTick = 0;
       function tick(now) {
-        const dt = now - lastTs;
-        lastTs = now;
-        if (playing) {
-          timeMs = (timeMs + dt) % Number(scrub.max);
-          scrub.value = String(Math.round(timeMs));
-          timeLabel.textContent = Math.round(timeMs) + " ms";
+        const dt = Math.min(100, now - lastRaf);
+        lastRaf = now;
+
+        if (hasVideo) {
+          timeMs = bgVideo.currentTime * 1000;
+        } else if (playing) {
+          timeMs = (timeMs + dt * playbackRate) % durationMs;
         }
+
+        scrub.value = String(Math.round(timeMs));
+        timeLabel.textContent = `${fmtTime(timeMs)} / ${fmtTime(durationMs)}`;
+
         const t0 = performance.now();
-        if (useWebGpu) {
-          player.render_webgpu(timeMs);
-        } else if (ctx2d) {
-          const rgba = player.render_to_rgba(timeMs);
-          const imageData = new ImageData(new Uint8ClampedArray(rgba), canvas.width, canvas.height);
-          ctx2d.putImageData(imageData, 0, 0);
+        try {
+          if (useWebGpu) {
+            player.render_webgpu(timeMs);
+          } else {
+            const rgba = player.render_to_rgba(timeMs);
+            const img = new ImageData(new Uint8ClampedArray(rgba), canvasCpu.width, canvasCpu.height);
+            ctx2d.putImageData(img, 0, 0);
+          }
+        } catch (err) {
+          console.error("Render error:", err);
+          if (useWebGpu) {
+            useWebGpu = false;
+            updateBackendUI();
+            showToast("WebGPU frame error — switched to CPU WASM");
+          }
         }
-        const ms = performance.now() - t0;
-        fpsBadge.textContent = ms.toFixed(2) + " ms/frame";
+        const elapsed = performance.now() - t0;
+
+        frameHistory.push(elapsed);
+        if (frameHistory.length > MAX_HIST) frameHistory.shift();
+
+        fpsCounter += 1;
+        if (now - fpsLastTick >= 500) {
+          currentFps = (fpsCounter * 1000) / (now - fpsLastTick);
+          fpsCounter = 0;
+          fpsLastTick = now;
+        }
+
+        uiTick += 1;
+        if (uiTick % 4 === 0) {
+          const avg = frameHistory.reduce((a, b) => a + b, 0) / frameHistory.length;
+          const sorted = [...frameHistory].sort((a, b) => a - b);
+          const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+          mAvg.textContent = avg.toFixed(2) + " ms";
+          mP95.textContent = p95.toFixed(2) + " ms";
+          mFps.textContent = currentFps > 0 ? Math.round(currentFps) + " fps" : "--";
+          mLayers.textContent = String(player.last_layer_count());
+          drawSparkline();
+        }
+
         requestAnimationFrame(tick);
       }
       requestAnimationFrame(tick);

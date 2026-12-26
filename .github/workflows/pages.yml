@@ -37,6 +37,16 @@ jobs:
           key: pages-wasm32
       - name: Build subrs-web (WASM + WebGPU)
         run: wasm-pack build crates/subrs-web --target web --out-dir ../../web/pkg --release
+      - name: Bundle open-source fonts for instant demo startup
+        run: |
+          mkdir -p web/fonts
+          cp fixtures/fonts/LiberationSans-Regular.ttf \
+             fixtures/fonts/LiberationSans-Bold.ttf \
+             fixtures/fonts/LiberationSans-Italic.ttf \
+             fixtures/fonts/DejaVuSans.ttf \
+             fixtures/fonts/LICENSE-Liberation.txt \
+             fixtures/fonts/LICENSE-DejaVu.txt \
+             web/fonts/
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
